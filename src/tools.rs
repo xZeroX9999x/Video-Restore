@@ -143,6 +143,41 @@ impl Toolbox {
     }
 }
 
+/// Si el directorio temporal del sistema no sirve (en Android sin `TMPDIR` es
+/// `/data/local/tmp`, inaccesible), usa para `tempfile` la carpeta `$HOME` o la
+/// del ejecutable.
+///
+/// Si ninguna vale no hace nada: el error posterior ya lo explica.
+pub(crate) fn ensure_temp_dir() {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let candidates = home.into_iter().chain(exe_dir);
+
+    if let Some(dir) = fallback_temp_dir(&env::temp_dir(), candidates, is_usable_temp_dir) {
+        // Solo falla si ya se había fijado otro, que entonces se conserva.
+        let _ = tempfile::env::override_temp_dir(&dir);
+    }
+}
+
+/// Primera candidata utilizable, o `None` si `current` ya sirve o ninguna vale.
+fn fallback_temp_dir(
+    current: &Path,
+    candidates: impl IntoIterator<Item = PathBuf>,
+    usable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if usable(current) {
+        return None;
+    }
+    candidates.into_iter().find(|dir| usable(dir))
+}
+
+/// Indica si en `dir` se puede crear un archivo temporal.
+fn is_usable_temp_dir(dir: &Path) -> bool {
+    dir.is_dir() && tempfile::tempfile_in(dir).is_ok()
+}
+
 /// Prepara una invocación de `program` sin entrada estándar ni consola.
 pub(crate) fn command(program: &Path) -> Command {
     let mut command = Command::new(program);
@@ -550,6 +585,34 @@ mod tests {
             assert!(error.contains("código de salida 1"), "{error}");
             assert!(error.len() < 10_000, "{}", error.len());
         }
+    }
+
+    #[test]
+    fn elige_temporal_solo_si_el_actual_no_sirve() {
+        let candidates = || ["mala", "buena", "otra"].map(PathBuf::from);
+        let choose = |current: &str, usable: &[&str]| {
+            fallback_temp_dir(Path::new(current), candidates(), |dir| {
+                usable.iter().any(|&name| dir == Path::new(name))
+            })
+        };
+
+        assert_eq!(choose("actual", &["actual", "buena"]), None);
+        assert_eq!(
+            choose("actual", &["buena", "otra"]),
+            Some(PathBuf::from("buena"))
+        );
+        assert_eq!(choose("actual", &[]), None);
+    }
+
+    #[test]
+    fn un_temporal_debe_ser_un_directorio_escribible() {
+        let tmp = tempfile::tempdir().expect("directorio temporal");
+        let file = tmp.path().join("archivo");
+        fs::write(&file, b"").expect("crear archivo");
+
+        assert!(is_usable_temp_dir(tmp.path()));
+        assert!(!is_usable_temp_dir(&file));
+        assert!(!is_usable_temp_dir(&tmp.path().join("no-existe")));
     }
 
     #[test]

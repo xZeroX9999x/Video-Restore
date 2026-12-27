@@ -11,7 +11,7 @@ use clap::{ArgAction, CommandFactory, Parser};
 use crate::encoder::Codec;
 use crate::filters::{Preset, Upscale};
 use crate::pipeline::{self, Event, Options, Progress};
-use crate::tools::Toolbox;
+use crate::tools::{self, Toolbox};
 
 /// Código de salida tras una cancelación.
 const EXIT_CANCELLED: u8 = 130;
@@ -127,6 +127,7 @@ impl Cli {
 /// Falla si los argumentos son incoherentes o faltan `ffmpeg` o `ffprobe`. El
 /// fallo de una entrada se informa y se refleja en el código de salida.
 pub fn run() -> anyhow::Result<ExitCode> {
+    tools::ensure_temp_dir();
     if std::env::args_os().len() <= 1 {
         Cli::command().print_help()?;
         return Ok(ExitCode::SUCCESS);

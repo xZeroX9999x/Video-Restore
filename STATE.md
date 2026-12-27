@@ -1,7 +1,7 @@
 # STATE.md — Seguimiento persistente de `vidrestore-rs`
 
-**Estado Global:** `FASE 4 - EN CURSO`
-**Tarea Activa:** `T5.1` (`T4.2` espera la prueba en Windows)
+**Estado Global:** `FASE 6 - PENDIENTE`
+**Tarea Activa:** `T6.1` (`T4.2` espera la prueba en Windows)
 
 ## Decisiones de Arquitectura
 
@@ -46,7 +46,7 @@
 - [ ] `T4.2`: Crear script `restaurar_nuclear.bat` (drag & drop rápido sin GUI) y `scripts/setup_bins.ps1` para verificar o guiar la descarga de `ffmpeg`, `realesrgan-ncnn-vulkan` y `rife-ncnn-vulkan` en `./bin/`.
 
 ### Fase 5 — Variante Android ARM64
-- [ ] `T5.1`: Validar compilación headless (`cargo check --no-default-features`), crear `scripts/build_android.sh` (compilación nativa en Termux y cruzada con `cargo-ndk` para `aarch64-linux-android`) y documentar rutas de ejecución en Android.
+- [x] `T5.1`: Validar compilación headless (`cargo check --no-default-features`), crear `scripts/build_android.sh` (compilación nativa en Termux y cruzada con `cargo-ndk` para `aarch64-linux-android`) y documentar rutas de ejecución en Android.
 
 ### Fase 6 — Validación Real End-to-End
 - [ ] `T6.1`: Crear test de integración y script que genere un video sintético degradado (240p con ruido y bloques fuertes vía FFmpeg), ejecute `vidrestore-rs` en modo `nuclear`, valide salida reproducible con audio y actualice `README.md`.
@@ -98,3 +98,8 @@
 - `src/gui.rs`: cola de videos, opciones, progreso y cancelar; la restauración corre en un hilo aparte. Sin argumentos se abre la ventana; con argumentos, la CLI.
 - Gates, clippy (Linux y Windows con GUI) y 97 tests pasan, incluido el dibujo sin ventana. PENDIENTE: abrirla en Windows (aspecto, arrastrar archivos, consola al hacer doble clic).
 - Propuesta sin decidir por el usuario: reanudar trabajos interrumpidos. Sin botón "Abrir archivo" (necesitaría la dependencia `rfd`).
+
+### 2026-12-27 — T5.1
+- `scripts/build_android.sh` (nativa y cruzada) y `docs/android.md`. Binario Android real compilado con el clang de Termux y probado en el teléfono: restaura videos en el almacenamiento compartido (Lanczos, CPU).
+- Corregido: sin `TMPDIR` el programa abortaba en Android (`tools::ensure_temp_dir`). Gates y 93 tests headless pasan.
+- Sin probar: el modo `--native` dentro de Termux y la vía `cargo-ndk`. Propuesta sin decidir: encoder `h264_mediacodec`.
