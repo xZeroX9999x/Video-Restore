@@ -1,10 +1,10 @@
 //! Orquestación de la restauración completa de un vídeo.
 //!
 //! Cada pista de audio se restaura entera y el vídeo por segmentos, que al final
-//! se unen sin recodificar, junto con los subtítulos de la entrada y los `.srt`
-//! y `.ass` sueltos que la acompañen. No imprime nada: informa mediante
-//! [`Event`], de modo que sirve tanto a la línea de órdenes como a una interfaz
-//! gráfica.
+//! se unen sin recodificar, junto con los subtítulos de la entrada y los sueltos
+//! (`.srt`, `.ass`, `.ssa` y `.sub`) que la acompañen. No imprime nada: informa
+//! mediante [`Event`], de modo que sirve tanto a la línea de órdenes como a una
+//! interfaz gráfica.
 //!
 //! Los segmentos terminados se guardan (ver [`crate::resume`]), de modo que
 //! repetir una restauración interrumpida continúa donde se quedó.
@@ -428,6 +428,7 @@ fn restore(
 
     // Después de `verify_segments`, que borra las copias anteriores.
     add_sidecars(
+        &toolbox.ffprobe,
         &sidecars,
         work_dir.path(),
         &mut found_subtitles,
@@ -549,27 +550,43 @@ fn restore(
 
 /// Copia en `dir` los subtítulos sueltos utilizables y los añade a `subtitles`.
 fn add_sidecars(
+    ffprobe: &Path,
     sidecars: &[Sidecar],
     dir: &Path,
     subtitles: &mut Vec<Subtitle>,
     reporter: &mut Reporter<'_>,
 ) {
     for (index, sidecar) in sidecars.iter().enumerate() {
-        match sidecar::prepare(sidecar, dir, index) {
-            Ok(assumed) => {
+        // Un archivo puede tener varios subtítulos (VobSub).
+        let prepared = sidecar::prepare(sidecar, dir, index).and_then(|assumed| {
+            let tracks = if sidecar.format == Format::VobSub {
+                sidecar::vobsub_tracks(ffprobe, sidecar, dir, index)?
+            } else {
+                vec![sidecar.tags.clone()]
+            };
+            Ok((assumed, tracks))
+        });
+        match prepared {
+            Ok((assumed, tracks)) => {
                 let name = sidecar.name();
                 if assumed {
                     reporter.warn(format!("{name} no está en UTF-8; se lee como Windows-1252"));
                 }
-                subtitles.push(Subtitle {
-                    source: Source::File {
-                        index,
-                        format: sidecar.format,
-                        name,
-                    },
-                    codec: sidecar.format.codec().to_string(),
-                    tags: sidecar.tags.clone(),
-                });
+                subtitles.extend(
+                    tracks
+                        .into_iter()
+                        .enumerate()
+                        .map(|(stream, tags)| Subtitle {
+                            source: Source::File {
+                                index,
+                                format: sidecar.format,
+                                name: name.clone(),
+                                stream,
+                            },
+                            codec: sidecar.format.codec().to_string(),
+                            tags,
+                        }),
+                );
             }
             Err(error) => reporter.warn(format!("se omite un subtítulo: {error:#}")),
         }
@@ -577,7 +594,7 @@ fn add_sidecars(
 }
 
 /// Copia en `dir` las fuentes de la carpeta del vídeo y sus subcarpetas que usan
-/// los `.ass` sueltos incluidos y que este no lleve ya adjuntas.
+/// los `.ass` y `.ssa` sueltos incluidos y que este no lleve ya adjuntas.
 ///
 /// Devuelve las copias, con su original, y cuántos adjuntos tiene la entrada
 /// (cero si no hay copias).
@@ -593,13 +610,14 @@ fn add_fonts(
     for (subtitle, _) in subtitles {
         let Source::File {
             index,
-            format: Format::Ass,
+            format: format @ (Format::Ass | Format::Ssa),
             name,
+            ..
         } = &subtitle.source
         else {
             continue;
         };
-        match fs::read_to_string(dir.join(resume::subtitle_name(*index, Format::Ass))) {
+        match fs::read_to_string(dir.join(resume::subtitle_name(*index, *format))) {
             Ok(text) => {
                 for font in fonts::used(&text) {
                     let key = fonts::normalize(&font);
@@ -644,7 +662,7 @@ fn add_fonts(
             ""
         };
         reporter.warn(format!(
-            "fuentes que usan los .ass y no están en la carpeta del vídeo ni en sus \
+            "fuentes que usan los .ass o .ssa y no están en la carpeta del vídeo ni en sus \
              subcarpetas: {}; si no están instaladas ni dentro del vídeo, se verá otra \
              letra{partial}",
             search.missing.join(", ")
@@ -1001,15 +1019,27 @@ impl Work<'_> {
         for (path, _) in tracks.audio {
             command.arg("-i").arg(path);
         }
-        let mut files = 0;
+        // Una entrada por archivo suelto, aunque aporte varios subtítulos.
+        let mut files: Vec<usize> = Vec::new();
         for (subtitle, _) in tracks.subtitles {
-            if let Source::File { index, format, .. } = &subtitle.source {
+            if let Source::File { index, format, .. } = &subtitle.source
+                && !files.contains(index)
+            {
                 // `-seek_timestamp 1` conserva sus tiempos: sin él, `ffmpeg`
                 // puede restarles el instante del primer texto.
+                command.args(["-seek_timestamp", "1"]);
+                // Solo se usa si el MicroDVD no indica los suyos.
+                if *format == Format::MicroDvd {
+                    command.arg("-subfps").arg(self.info.fps.to_string());
+                }
+                let copy = match format {
+                    Format::VobSub => resume::subtitle_index_name(*index),
+                    _ => resume::subtitle_name(*index, *format),
+                };
                 command
-                    .args(["-seek_timestamp", "1", "-f", format.extension(), "-i"])
-                    .arg(self.dir.join(resume::subtitle_name(*index, *format)));
-                files += 1;
+                    .args(["-f", format.demuxer(), "-i"])
+                    .arg(self.dir.join(copy));
+                files.push(*index);
             }
         }
         // La entrada original aporta sus subtítulos, metadatos y capítulos.
@@ -1017,14 +1047,14 @@ impl Work<'_> {
         for input in 1..=tracks.audio.len() {
             command.args(["-map", &format!("{input}:a:0")]);
         }
-        let original = (tracks.audio.len() + files + 1).to_string();
-        let mut file_input = tracks.audio.len();
+        let original = (tracks.audio.len() + files.len() + 1).to_string();
         for (subtitle, _) in tracks.subtitles {
-            let map = match subtitle.source {
+            let map = match &subtitle.source {
                 Source::Embedded(position) => format!("{original}:s:{position}"),
-                Source::File { .. } => {
-                    file_input += 1;
-                    format!("{file_input}:s:0")
+                Source::File { index, stream, .. } => {
+                    // Todos los archivos se han añadido arriba.
+                    let before = files.iter().take_while(|&file| file != index).count();
+                    format!("{}:s:{stream}", tracks.audio.len() + 1 + before)
                 }
             };
             command.args(["-map", &map]);
@@ -2110,7 +2140,7 @@ mod tests {
         }
 
         /// Genera `entrada.mkv`, con un subtítulo incrustado, y varios `.srt`
-        /// sueltos: dos utilizables y dos que no lo son.
+        /// sueltos: tres utilizables, dos que no lo son y uno de otro vídeo.
         fn with_sidecars(toolbox: &Toolbox, dir: &Path) -> PathBuf {
             let cue = "1\n00:00:01,000 --> 00:00:02,000\nhola\n";
             fs::write(dir.join("fuente.srt"), cue).expect("escribir");
@@ -2124,7 +2154,13 @@ mod tests {
                 \xBFQu\xE9 tal, se\xF1or?\r\n\r\n\
                 2\r\n00:00:05,500 --> 00:00:06,500\r\n\
                 \xBFQu\xE9 tal, se\xF1or?\r\n";
-            fs::write(dir.join("entrada.es.forced.srt"), forced).expect("escribir");
+            for folder in ["Subs", "Otra"] {
+                fs::create_dir(dir.join(folder)).expect("crear carpeta");
+            }
+            fs::write(dir.join("Subs/entrada.es.forced.srt"), forced).expect("escribir");
+            fs::write(dir.join("Subs/2_English.srt"), cue).expect("escribir");
+            fs::write(dir.join("Otra/entrada.mkv"), "otro").expect("escribir");
+            fs::write(dir.join("Otra/entrada.fr.srt"), cue).expect("escribir");
             fs::write(dir.join("entrada.srt"), cue).expect("escribir");
             fs::write(dir.join("entrada.roto.srt"), cue).expect("escribir");
             fs::write(dir.join("entrada.en.srt"), "sin tiempos\n").expect("escribir");
@@ -2155,6 +2191,7 @@ mod tests {
                 let tmp = tempfile::tempdir().expect("directorio temporal");
                 let input = with_sidecars(&toolbox, tmp.path());
                 let before = contents(tmp.path());
+                let top_level = entries(tmp.path()).len();
                 let options = Options {
                     container,
                     ..options(&input)
@@ -2162,15 +2199,19 @@ mod tests {
 
                 let (output, warnings) = restore_ok(&toolbox, &options);
 
+                // El incrustado, `entrada.srt` y los dos de `Subs/`.
                 let subtitles = streams(&toolbox, &output, "s");
-                assert_eq!(codecs(&subtitles), [codec; 3]);
-                assert_eq!(languages(&subtitles), [Some("eng"), Some("spa"), None]);
-                assert!(subtitles[1].1.flags.contains(&"forced"), "{subtitles:?}");
-                assert!(!subtitles[2].1.flags.contains(&"forced"), "{subtitles:?}");
-                let text = subtitle_text(&toolbox, &output, 1);
+                assert_eq!(codecs(&subtitles), [codec; 4]);
+                assert_eq!(
+                    languages(&subtitles),
+                    [Some("eng"), None, Some("eng"), Some("spa")]
+                );
+                assert!(subtitles[3].1.flags.contains(&"forced"), "{subtitles:?}");
+                assert!(!subtitles[1].1.flags.contains(&"forced"), "{subtitles:?}");
+                let text = subtitle_text(&toolbox, &output, 3);
                 assert_eq!(text.matches("¿Qué tal, señor?").count(), 2, "{text}");
                 assert!(text.contains("00:00:05,"), "{text}");
-                for position in 0..3 {
+                for position in 0..4 {
                     let start = first_subtitle(&toolbox, &output, position);
                     assert!((start - 1.0).abs() < 0.1, "{position}: {start}");
                 }
@@ -2184,7 +2225,176 @@ mod tests {
                 let mut after = contents(tmp.path());
                 after.retain(|(name, _)| Some(name.as_os_str()) != output.file_name());
                 assert_eq!(after, before);
-                assert_eq!(entries(tmp.path()).len(), before.len() + 1);
+                assert_eq!(entries(tmp.path()).len(), top_level + 1);
+            }
+        }
+
+        /// Genera `entrada.mkv`, de 25 fps, con un `.ssa` en Windows-1252 y dos
+        /// MicroDVD sueltos, uno con su línea de fps y otro sin ella.
+        fn with_ssa_and_microdvd(toolbox: &Toolbox, dir: &Path) -> PathBuf {
+            let args = "-f lavfi -t 7 -i testsrc2=s=64x48:r=25 \
+                        -f lavfi -t 7 -i sine=f=440:r=44100 \
+                        -c:v ffv1 -c:a pcm_s16le entrada.mkv";
+            let args: Vec<&str> = args.split_whitespace().collect();
+            ffmpeg(toolbox, dir, &args);
+            let ssa: &[u8] = b"[Script Info]\r\nScriptType: v4.00\r\n\r\n\
+                [V4 Styles]\r\n\
+                Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+                TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, \
+                Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\r\n\
+                Style: Cartel,Arial,20,16777215,65535,65535,0,0,0,1,1,2,2,10,10,10,0,1\r\n\r\n\
+                [Events]\r\n\
+                Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, \
+                Effect, Text\r\n\
+                Dialogue: Marked=0,0:00:01.00,0:00:02.00,Cartel,,0000,0000,0000,,\
+                \xBFSe\xF1al de ni\xF1o?\r\n";
+            fs::write(dir.join("entrada.ssa"), ssa).expect("escribir");
+            // Manda su línea: a 50 fps, el fotograma 50 es el segundo 1.
+            fs::write(dir.join("entrada.en.sub"), "{1}{1}50\n{50}{100}with rate\n")
+                .expect("escribir");
+            // Sin ella valen los 25 fps del vídeo.
+            fs::write(dir.join("entrada.es.sub"), b"{25}{50}\xBFqu\xE9?\r\n").expect("escribir");
+            dir.join("entrada.mkv")
+        }
+
+        #[test]
+        #[ignore = "requiere ffmpeg en el PATH"]
+        fn incluye_los_ssa_y_microdvd_sueltos() {
+            let toolbox = toolbox();
+            for (container, expected) in [
+                (Container::Mp4, ["mov_text", "mov_text", "mov_text"]),
+                (Container::Mkv, ["subrip", "subrip", "ass"]),
+            ] {
+                let tmp = tempfile::tempdir().expect("directorio temporal");
+                let input = with_ssa_and_microdvd(&toolbox, tmp.path());
+                let before = contents(tmp.path());
+                let options = Options {
+                    container,
+                    ..options(&input)
+                };
+
+                let (output, _) = restore_ok(&toolbox, &options);
+
+                let subtitles = streams(&toolbox, &output, "s");
+                assert_eq!(codecs(&subtitles), expected);
+                assert_eq!(languages(&subtitles), [Some("eng"), Some("spa"), None]);
+                for (position, text) in ["with rate", "¿qué?", "¿Señal de niño?"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let found = subtitle_text(&toolbox, &output, position);
+                    assert!(found.contains(text), "{found}");
+                    let start = first_subtitle(&toolbox, &output, position);
+                    assert!((start - 1.0).abs() < 0.1, "{position}: {start}");
+                }
+                if container == Container::Mkv {
+                    let ass =
+                        extract_subtitle(&toolbox, &output, 2, &["-c:s", "copy", "-f", "ass"]);
+                    for expected in ["[V4 Styles]", "Style: Cartel"] {
+                        assert!(ass.contains(expected), "{expected}: {ass}");
+                    }
+                }
+                let mut after = contents(tmp.path());
+                after.retain(|(name, _)| Some(name.as_os_str()) != output.file_name());
+                assert_eq!(after, before);
+            }
+        }
+
+        /// Un sector de 2048 bytes de un `.sub` de VobSub, con un subtítulo de
+        /// 16x2 puntos para la pista `track`.
+        fn vobsub_sector(track: u8) -> Vec<u8> {
+            // Tamaño, posición del control y una línea por cada campo.
+            let mut picture = vec![0, 38, 0, 8, 0, 1, 0, 1];
+            // Mostrar: paleta, transparencia, área y posición de los campos.
+            picture.extend([0, 0, 0, 32, 3, 0x32, 0x10, 4, 0xFF, 0xF0]);
+            picture.extend([5, 0, 0, 0x0F, 0, 0, 1, 6, 0, 4, 0, 6, 1, 0xFF]);
+            // Ocultar, unos dos segundos después.
+            picture.extend([0, 0xAF, 0, 32, 2, 0xFF]);
+            assert_eq!(picture.len(), 38);
+
+            // Cabecera de paquete y PES privado, con su instante.
+            let mut sector = vec![0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xC3, 0xF8];
+            sector.extend([0, 0, 1, 0xBD, 0, 47, 0x81, 0x80, 5]);
+            sector.extend([0x21, 0, 1, 0, 1, 0x20 + track]);
+            sector.extend(picture);
+            // Relleno hasta completar el sector.
+            let padding = u16::try_from(2048 - sector.len() - 6).expect("cabe");
+            sector.extend([0, 0, 1, 0xBE]);
+            sector.extend(padding.to_be_bytes());
+            sector.resize(2048, 0xFF);
+            sector
+        }
+
+        /// Instantes, en segundos, de los subtítulos `s:position` de `file`.
+        fn packet_times(toolbox: &Toolbox, file: &Path, position: usize) -> Vec<f64> {
+            let output = tools::command(&toolbox.ffprobe)
+                .args(["-v", "error", "-select_streams", &format!("s:{position}")])
+                .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+                .arg(file)
+                .output()
+                .expect("ejecutar ffprobe");
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| line.trim().trim_end_matches(',').parse().ok())
+                .collect()
+        }
+
+        #[test]
+        #[ignore = "requiere ffmpeg en el PATH"]
+        fn incluye_un_vobsub_con_dos_idiomas() {
+            let toolbox = toolbox();
+            for container in [Container::Mp4, Container::Mkv] {
+                let tmp = tempfile::tempdir().expect("directorio temporal");
+                let args = "-f lavfi -t 7 -i testsrc2=s=64x48:r=25 \
+                            -f lavfi -t 7 -i sine=f=440:r=44100 \
+                            -c:v ffv1 -c:a pcm_s16le entrada.mkv";
+                let args: Vec<&str> = args.split_whitespace().collect();
+                ffmpeg(&toolbox, tmp.path(), &args);
+                let sub = [vobsub_sector(0), vobsub_sector(1)].concat();
+                fs::write(tmp.path().join("entrada.sub"), sub).expect("escribir");
+                let palette = ["000000", "ffffff"].repeat(8).join(", ");
+                let idx = format!(
+                    "# VobSub index file, v7 (do not modify this line!)\n\
+                     size: 720x576\npalette: {palette}\n\n\
+                     id: es, index: 0\n\
+                     timestamp: 00:00:01:000, filepos: 000000000\n\n\
+                     id: en, index: 1\n\
+                     timestamp: 00:00:01:000, filepos: 000000800\n"
+                );
+                fs::write(tmp.path().join("entrada.idx"), idx).expect("escribir");
+                let input = tmp.path().join("entrada.mkv");
+                let before = contents(tmp.path());
+                let options = Options {
+                    container,
+                    ..options(&input)
+                };
+
+                let (output, warnings) = restore_ok(&toolbox, &options);
+
+                let subtitles = streams(&toolbox, &output, "s");
+                if container == Container::Mkv {
+                    assert_eq!(codecs(&subtitles), ["dvd_subtitle"; 2], "{warnings:?}");
+                    assert_eq!(languages(&subtitles), [Some("spa"), Some("eng")]);
+                    for position in 0..2 {
+                        let times = packet_times(&toolbox, &output, position);
+                        assert!(
+                            times.first().is_some_and(|time| (time - 1.0).abs() < 0.1),
+                            "{position}: {times:?}"
+                        );
+                    }
+                } else {
+                    assert!(subtitles.is_empty(), "{subtitles:?}");
+                    let named: Vec<&String> = warnings
+                        .iter()
+                        .filter(|warning| warning.contains("entrada.sub"))
+                        .collect();
+                    assert_eq!(named.len(), 1, "{warnings:?}");
+                    assert_eq!(named[0].matches("entrada.sub").count(), 1, "{named:?}");
+                }
+                let mut after = contents(tmp.path());
+                after.retain(|(name, _)| Some(name.as_os_str()) != output.file_name());
+                assert_eq!(after, before);
             }
         }
 

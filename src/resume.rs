@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Context;
 
@@ -40,6 +40,12 @@ pub(crate) const AUDIO_PARTIAL: &str = "parcial_audio.m4a";
 
 /// Espera antes de repetir un análisis fallido.
 const PROBE_RETRY: Duration = Duration::from_millis(200);
+
+/// Tiempo que se espera a que se libere la carpeta antes de darla por ocupada.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// Espera entre dos intentos de bloquearla.
+const LOCK_RETRY: Duration = Duration::from_millis(20);
 
 /// Trabajo guardado de una restauración sin terminar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,20 +102,25 @@ pub(crate) fn subtitle_name(index: usize, format: Format) -> String {
     format!("subtitulo_{index:02}.{}", format.extension())
 }
 
+/// Nombre de la copia del `.idx` del VobSub suelto número `index`.
+pub(crate) fn subtitle_index_name(index: usize) -> String {
+    format!("subtitulo_{index:02}.idx")
+}
+
 /// Indica si `name` es una copia de un subtítulo suelto.
 fn is_subtitle_name(name: &str) -> bool {
-    let Some((index, extension)) = name
+    let Some(index) = name
         .strip_prefix("subtitulo_")
         .and_then(|rest| rest.split_once('.'))
+        .and_then(|(index, _)| index.parse().ok())
     else {
         return false;
     };
     // Solo los nombres exactos que genera el programa.
-    index
-        .parse()
-        .ok()
-        .zip(Format::from_extension(extension))
-        .is_some_and(|(index, format)| subtitle_name(index, format) == name)
+    name == subtitle_index_name(index)
+        || [Format::Srt, Format::Ass, Format::Ssa, Format::VobSub]
+            .into_iter()
+            .any(|format| subtitle_name(index, format) == name)
 }
 
 /// Hash FNV-1a de 64 bits, estable entre versiones de Rust.
@@ -370,12 +381,20 @@ fn acquire(dir: &Path) -> anyhow::Result<Option<File>> {
         .truncate(false)
         .open(&path)
         .with_context(|| format!("no se pudo crear {}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => {
-            anyhow::bail!("ya hay otra restauración de este vídeo en curso")
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            // Un proceso lanzado por otro hilo puede retener un instante un
+            // bloqueo ya soltado.
+            Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
+                thread::sleep(LOCK_RETRY);
+            }
+            Err(TryLockError::WouldBlock) => {
+                anyhow::bail!("ya hay otra restauración de este vídeo en curso")
+            }
+            Err(TryLockError::Error(_)) => return Ok(None),
         }
-        Err(TryLockError::Error(_)) => Ok(None),
     }
 }
 
@@ -843,7 +862,9 @@ pub(crate) mod tests {
             "subtitulo_mio.srt",
             "subtitulo_1.ass",
             "subtitulo_00.ASS",
-            "subtitulo_00.ssa",
+            "subtitulo_00.SUB",
+            "subtitulo_1.idx",
+            "subtitulo_00.vtt",
             "fuente_1.ttf",
             "fuente_00.TTF",
             "fuente_00.woff",
@@ -860,6 +881,9 @@ pub(crate) mod tests {
             "subtitulo_00.srt",
             "subtitulo_12.srt",
             "subtitulo_01.ass",
+            "subtitulo_02.ssa",
+            "subtitulo_03.sub",
+            "subtitulo_03.idx",
             "fuente_00.ttf",
             "fuente_01.otf",
             "fuente_12.ttc",
@@ -912,6 +936,27 @@ pub(crate) mod tests {
 
         drop(first);
         WorkDir::open(tmp.path(), &identity, false).expect("libre");
+    }
+
+    /// Un proceso recién lanzado retiene el bloqueo hasta que ejecuta su programa.
+    #[cfg(unix)]
+    #[test]
+    fn el_bloqueo_tolera_que_se_lancen_procesos() {
+        let tmp = tempfile::tempdir().expect("directorio temporal");
+        let stop = AtomicBool::new(false);
+
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                });
+            }
+            let failures = (0..500).filter(|_| acquire(tmp.path()).is_err()).count();
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(failures, 0);
+        });
     }
 
     #[test]
