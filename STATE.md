@@ -1,0 +1,47 @@
+# STATE.md — Seguimiento persistente de `vidrestore-rs`
+
+**Estado Global:** `FASE 0 - PENDIENTE`
+**Tarea Activa:** `T0.1`
+
+## Decisiones de Arquitectura
+
+- `cli.rs`: argumentos y modo headless (`clap`).
+- `tools.rs`: detección de binarios externos (`./bin/`, luego `PATH`).
+- `filters.rs`: presets y cadenas de filtros de video (pre-limpieza y masterización).
+- `audio.rs`: sondeo y restauración de audio.
+- `chunker.rs`: sondeo de FPS y segmentación CFR.
+- `ai.rs`: Real-ESRGAN y RIFE vía Vulkan, con fallback Lanczos.
+- `encoder.rs`: detección de encoders GPU, con fallback CPU.
+- `pipeline.rs`: orquestación de etapas, ensamblaje final y progreso.
+- `gui.rs`: interfaz `eframe`/`egui`, solo con la feature `gui`.
+
+## Backlog Atómico (Checklist)
+
+### Fase 0 — Scaffolding Aislado
+- [ ] `T0.1`: Inicializar crate Cargo `vidrestore-rs` con feature flags (`default = ["gui"]`, núcleo sin GUI para Android), dependencias (`anyhow`, `clap`, `tempfile`, `eframe` opcional), carpeta `bin/` y `.gitignore`.
+
+### Fase 1 — Detección de Motores y GPU
+- [ ] `T1.1`: Implementar `src/tools.rs` para detectar binarios portables (`./bin/` primero, luego `PATH`, con `.exe` automático en Windows) para `ffmpeg`, `ffprobe`, `realesrgan-ncnn-vulkan` y `rife-ncnn-vulkan`.
+- [ ] `T1.2`: Implementar `src/encoder.rs` para detectar encoders por hardware disponibles (`h264_nvenc`, `hevc_nvenc`, `h264_amf`, `hevc_amf`, `h264_qsv`, `hevc_qsv`) con fallback seguro a `libx264`/`libx265`.
+
+### Fase 2 — Filtros Agresivos, Audio y Segmentación
+- [ ] `T2.1`: Implementar `src/filters.rs` con presets `Balanced`, `Aggressive` y `Nuclear` (pre-limpieza y post-masterización anti-plástico con supersampling 4x a 2x y grano orgánico).
+- [ ] `T2.2`: Implementar `src/audio.rs` (restauración de audio y sondeo de pista) y `src/chunker.rs` (sondeo de FPS vía `ffprobe` y segmentación CFR segura por bloques de N segundos).
+
+### Fase 3 — Motor IA Vulkan y Orquestador de Pipeline
+- [ ] `T3.1`: Implementar `src/ai.rs` (extracción de frames, ejecución de Real-ESRGAN y RIFE con borrado inmediato de temporales por segmento y fallback Lanczos).
+- [ ] `T3.2`: Implementar `src/pipeline.rs` y `src/cli.rs` uniendo las 5 etapas, ensamblaje final `concat` + audio y reporte de progreso estructurado (porcentaje por chunk y ETA).
+
+### Fase 4 — Experiencia Windows (GUI + Portabilidad)
+- [ ] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
+- [ ] `T4.2`: Crear script `restaurar_nuclear.bat` (drag & drop rápido sin GUI) y `scripts/setup_bins.ps1` para verificar o guiar la descarga de `ffmpeg`, `realesrgan-ncnn-vulkan` y `rife-ncnn-vulkan` en `./bin/`.
+
+### Fase 5 — Variante Android ARM64
+- [ ] `T5.1`: Validar compilación headless (`cargo check --no-default-features`), crear `scripts/build_android.sh` (compilación nativa en Termux y cruzada con `cargo-ndk` para `aarch64-linux-android`) y documentar rutas de ejecución en Android.
+
+### Fase 6 — Validación Real End-to-End
+- [ ] `T6.1`: Crear test de integración y script que genere un video sintético degradado (240p con ruido y bloques fuertes vía FFmpeg), ejecute `vidrestore-rs` en modo `nuclear`, valide salida reproducible con audio y actualice `README.md`.
+
+## Log de Sesiones / Bloqueos
+
+<!-- Resumen de 3 líneas por sesión. -->
