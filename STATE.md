@@ -1,7 +1,7 @@
 # STATE.md — Seguimiento persistente de `vidrestore-rs`
 
-**Estado Global:** `FASE 0 - PENDIENTE`
-**Tarea Activa:** `T0.1`
+**Estado Global:** `FASE 1 - EN CURSO`
+**Tarea Activa:** `T1.1`
 
 ## Decisiones de Arquitectura
 
@@ -15,10 +15,19 @@
 - `pipeline.rs`: orquestación de etapas, ensamblaje final y progreso.
 - `gui.rs`: interfaz `eframe`/`egui`, solo con la feature `gui`.
 
+## Entorno de Desarrollo
+
+- `/storage` es noexec: los build scripts no pueden ejecutarse ahí. Compilar siempre con `CARGO_TARGET_DIR="$HOME/.cache/vidrestore-target"` (exportado en `~/.bashrc`).
+- En shells no interactivos, cargar antes `. "$HOME/.cargo/env"` y exportar `CARGO_TARGET_DIR`.
+- Rust 1.101.0 vía rustup, host `aarch64-unknown-linux-gnu`.
+- `cc` es el clang de Termux (Bionic) y no enlaza glibc. `~/.cargo/config.toml` usa `~/.local/bin/cc-ubuntu-gnu` con el sysroot `~/.local/vidrestore-sysroot` y las CA de Termux.
+- Gates en paralelo: usar `CARGO_TARGET_DIR="$HOME/.cache/vidrestore-target-headless"` para `--no-default-features`.
+- `eframe` usa el backend `glow` (sin `wgpu`) para reducir dependencias y tiempo de compilación.
+
 ## Backlog Atómico (Checklist)
 
 ### Fase 0 — Scaffolding Aislado
-- [ ] `T0.1`: Inicializar crate Cargo `vidrestore-rs` con feature flags (`default = ["gui"]`, núcleo sin GUI para Android), dependencias (`anyhow`, `clap`, `tempfile`, `eframe` opcional), carpeta `bin/` y `.gitignore`.
+- [x] `T0.1`: Inicializar crate Cargo `vidrestore-rs` con feature flags (`default = ["gui"]`, núcleo sin GUI para Android), dependencias (`anyhow`, `clap`, `tempfile`, `eframe` opcional), carpeta `bin/` y `.gitignore`.
 
 ### Fase 1 — Detección de Motores y GPU
 - [ ] `T1.1`: Implementar `src/tools.rs` para detectar binarios portables (`./bin/` primero, luego `PATH`, con `.exe` automático en Windows) para `ffmpeg`, `ffprobe`, `realesrgan-ncnn-vulkan` y `rife-ncnn-vulkan`.
@@ -45,3 +54,8 @@
 ## Log de Sesiones / Bloqueos
 
 <!-- Resumen de 3 líneas por sesión. -->
+
+### 2026-12-27 — T0.1
+- Crate creado con feature `gui` opcional; ambos gates pasan y el núcleo headless no arrastra dependencias gráficas.
+- Resuelto: faltaban CA para cargo y un linker glibc (ver Entorno de Desarrollo).
+- Aviso esperado: `cargo::unused_dependencies` en `tempfile` (hasta T3.1) y `eframe` (hasta T4.1).

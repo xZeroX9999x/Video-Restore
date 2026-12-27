@@ -1,0 +1,7 @@
+//! Núcleo de `vidrestore-rs`: restauración de videos de baja calidad.
+//!
+//! El núcleo no depende de bibliotecas gráficas, de modo que puede compilarse
+//! sin la feature `gui` (modo headless, por ejemplo en Android ARM64).
+
+/// Indica si el binario se compiló con la interfaz gráfica.
+pub const GUI_HABILITADA: bool = cfg!(feature = "gui");

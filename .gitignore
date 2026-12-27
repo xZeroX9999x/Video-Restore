@@ -1,0 +1,12 @@
+/target
+
+# Binarios externos portables
+bin/*
+!bin/.gitkeep
+
+# Temporales
+*.tmp
+/tmp/
+
+# Configuración local
+.claude/settings.local.json
