@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use eframe::egui;
 
-use crate::cli::format_eta;
+use crate::cli::{format_eta, resumed_message};
 use crate::encoder::Codec;
 use crate::filters::{Preset, Upscale};
-use crate::pipeline::{self, Event, Options, Progress};
+use crate::pipeline::{self, Event, Options, Progress, SavedJob};
 use crate::tools::Toolbox;
 
 /// Título de la ventana.
@@ -157,6 +157,10 @@ struct Item {
     id: u64,
     path: PathBuf,
     status: Status,
+    /// Opciones con las que se procesó, para reanudar con las mismas.
+    options: Option<Options>,
+    /// Trabajo que quedó guardado tras un error o una cancelación.
+    saved: Option<SavedJob>,
 }
 
 /// Opciones elegidas en la ventana.
@@ -198,7 +202,7 @@ impl Settings {
 /// Mensaje del hilo de trabajo.
 enum Message {
     Event(Event),
-    Finished(anyhow::Result<PathBuf>),
+    Finished(anyhow::Result<PathBuf>, Option<SavedJob>),
 }
 
 /// Trabajo en curso.
@@ -278,6 +282,8 @@ impl Model {
             id: self.next_id,
             path,
             status: Status::Waiting,
+            options: None,
+            saved: None,
         });
         self.next_id += 1;
     }
@@ -292,6 +298,59 @@ impl Model {
         self.queue.retain(|item| item.status.is_pending());
     }
 
+    /// Indica si `path` ya está en espera o procesándose.
+    fn is_queued(&self, path: &Path) -> bool {
+        self.queue
+            .iter()
+            .any(|item| item.status.is_pending() && item.path == path)
+    }
+
+    /// Devuelve a la cola un vídeo fallido o cancelado. Con trabajo guardado
+    /// conserva sus opciones; sin él, usará las que haya al empezar.
+    fn requeue(&mut self, id: u64) {
+        let Some(index) = self.queue.iter().position(|item| item.id == id) else {
+            return;
+        };
+        if self.is_queued(&self.queue[index].path) {
+            return;
+        }
+        let item = &mut self.queue[index];
+        if matches!(item.status, Status::Failed(_) | Status::Cancelled) {
+            if item.saved.take().is_none() {
+                item.options = None;
+            }
+            item.status = Status::Waiting;
+        }
+    }
+
+    /// Borra el trabajo guardado de un vídeo.
+    fn discard(&mut self, id: u64) {
+        let Some(options) = self
+            .queue
+            .iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.options.clone())
+        else {
+            return;
+        };
+        match pipeline::discard_job(&options) {
+            Ok(()) => self.set_saved(&options, None),
+            Err(error) => self.warnings.push(format!(
+                "{}: no se pudo descartar: {error:#}",
+                file_name(&options.input)
+            )),
+        }
+    }
+
+    /// Anota lo guardado en los elementos terminados del mismo trabajo.
+    fn set_saved(&mut self, options: &Options, saved: Option<SavedJob>) {
+        for item in &mut self.queue {
+            if !item.status.is_pending() && item.options.as_ref() == Some(options) {
+                item.saved = saved;
+            }
+        }
+    }
+
     /// Empieza a procesar la cola.
     fn start(&mut self) {
         if self.is_running() || !self.has_waiting() {
@@ -303,6 +362,7 @@ impl Model {
 
     /// Lanza el primer vídeo en espera, si lo hay.
     fn start_next(&mut self) {
+        let settings = self.settings;
         let Some(item) = self
             .queue
             .iter_mut()
@@ -313,7 +373,10 @@ impl Model {
         self.summary = None;
         self.progress = None;
 
-        let options = self.settings.options(&item.path);
+        let options = item
+            .options
+            .get_or_insert_with(|| settings.options(&item.path))
+            .clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let (sender, messages) = mpsc::channel();
         let restore = Arc::clone(&self.restore);
@@ -331,7 +394,12 @@ impl Model {
                     let _ = channel.send(Message::Event(event));
                     wake();
                 });
-                let _ = channel.send(Message::Finished(result));
+                // Aquí y no en la interfaz, que no debe esperar al disco.
+                let saved = result
+                    .is_err()
+                    .then(|| pipeline::saved_job(&options))
+                    .flatten();
+                let _ = channel.send(Message::Finished(result, saved));
             });
 
         match spawned {
@@ -368,7 +436,7 @@ impl Model {
             };
             match received {
                 Ok(Message::Event(event)) => self.on_event(event),
-                Ok(Message::Finished(result)) => {
+                Ok(Message::Finished(result, saved)) => {
                     let status = match result {
                         Ok(output) => Status::Done(output),
                         Err(error) if pipeline::is_cancelled(&error) => Status::Cancelled,
@@ -376,7 +444,7 @@ impl Model {
                     };
                     // El hilo ya está terminando: no hace falta esperarlo.
                     if let Some(job) = self.job.take() {
-                        self.finish(job.id, status);
+                        self.finish(job.id, status, saved);
                     }
                 }
                 Err(TryRecvError::Empty) => return,
@@ -389,7 +457,13 @@ impl Model {
                         };
                         let status =
                             Status::Failed(format!("fallo interno de la restauración: {reason}"));
-                        self.finish(job.id, status);
+                        let saved = self
+                            .queue
+                            .iter()
+                            .find(|item| item.id == job.id)
+                            .and_then(|item| item.options.as_ref())
+                            .and_then(pipeline::saved_job);
+                        self.finish(job.id, status, saved);
                     }
                 }
             }
@@ -397,9 +471,14 @@ impl Model {
     }
 
     /// Anota el resultado y sigue con la cola, salvo si se canceló.
-    fn finish(&mut self, id: u64, status: Status) {
+    fn finish(&mut self, id: u64, status: Status, saved: Option<SavedJob>) {
+        let mut options = None;
         if let Some(item) = self.queue.iter_mut().find(|item| item.id == id) {
             item.status = status;
+            options = item.options.clone();
+        }
+        if let Some(options) = options {
+            self.set_saved(&options, saved);
         }
         self.progress = None;
         if self.cancelling {
@@ -430,6 +509,13 @@ impl Model {
                     sr_model.map_or("lanczos", |model| model.name()),
                     if interpolation { "sí" } else { "no" },
                 ));
+            }
+            Event::Resumed { done, chunks } => {
+                let message = resumed_message(done, chunks);
+                self.summary = Some(match self.summary.take() {
+                    Some(summary) => format!("{summary}\n{message}"),
+                    None => message,
+                });
             }
             Event::Warning(message) => {
                 let name = self
@@ -647,12 +733,12 @@ fn draw_queue(model: &mut Model, ui: &mut egui::Ui) {
     }
     ui.separator();
     ui.strong("Cola");
-    let mut removed = None;
+    let mut action = None;
     for item in &model.queue {
         ui.push_id(item.id, |ui| {
             ui.horizontal(|ui| {
                 if item.status == Status::Waiting && ui.small_button("Quitar").clicked() {
-                    removed = Some(item.id);
+                    action = Some(Action::Remove(item.id));
                 }
                 ui.add(egui::Label::new(file_name(&item.path)).truncate())
                     .on_hover_text(item.path.display().to_string());
@@ -666,11 +752,41 @@ fn draw_queue(model: &mut Model, ui: &mut egui::Ui) {
                 }
                 Status::Cancelled => ui.weak("Cancelado"),
             };
+            if matches!(item.status, Status::Failed(_) | Status::Cancelled) {
+                let free = !model.is_queued(&item.path);
+                ui.horizontal(|ui| {
+                    let retry = if let Some(saved) = item.saved {
+                        ui.label(format!(
+                            "Guardado: {} de {} segmentos",
+                            saved.done, saved.chunks
+                        ));
+                        "Reanudar"
+                    } else {
+                        "Reintentar"
+                    };
+                    if ui.add_enabled(free, egui::Button::new(retry)).clicked() {
+                        action = Some(Action::Requeue(item.id));
+                    }
+                    if item.saved.is_some() && ui.button("Descartar").clicked() {
+                        action = Some(Action::Discard(item.id));
+                    }
+                });
+            }
         });
     }
-    if let Some(id) = removed {
-        model.remove(id);
+    match action {
+        Some(Action::Remove(id)) => model.remove(id),
+        Some(Action::Requeue(id)) => model.requeue(id),
+        Some(Action::Discard(id)) => model.discard(id),
+        None => {}
     }
+}
+
+/// Lo que se pide sobre un vídeo de la cola.
+enum Action {
+    Remove(u64),
+    Requeue(u64),
+    Discard(u64),
 }
 
 fn draw_warnings(warnings: &[String], ui: &mut egui::Ui) {
@@ -840,6 +956,59 @@ mod tests {
         assert_eq!(model.queue.len(), 2);
         model.remove(id);
         assert_eq!(model.queue.len(), 1);
+    }
+
+    #[test]
+    fn reanuda_con_sus_opciones_y_descarta() {
+        let tmp = tempfile::tempdir().expect("directorio temporal");
+        let input = tmp.path().join("peli.avi");
+        std::fs::write(&input, b"x").expect("crear archivo");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let mut model = model(move |options, _, on_event| {
+            record.lock().expect("registro").push(options.clone());
+            on_event(Event::Resumed { done: 2, chunks: 4 });
+            crate::resume::tests::save_job(options, 2);
+            anyhow::bail!("fallo de la GPU")
+        });
+        let ctx = egui::Context::default();
+        let shows = |found: &[String], text: &str| found.iter().any(|t| t.contains(text));
+        model.add(input);
+        model.start();
+        settle(&mut model);
+
+        let id = model.queue[0].id;
+        assert_eq!(model.queue[0].saved, Some(SavedJob { done: 2, chunks: 4 }));
+        let found = frame(&ctx, &mut model);
+        for text in [
+            "Guardado: 2 de 4",
+            "Reanudar",
+            "Descartar",
+            "reanudando: 2 de 4",
+        ] {
+            assert!(shows(&found, text), "{text}: {found:?}");
+        }
+
+        model.settings.preset = Preset::Nuclear;
+        model.requeue(id);
+        assert_eq!(statuses(&model), [Status::Waiting]);
+        model.start();
+        settle(&mut model);
+        {
+            let seen = seen.lock().expect("registro");
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0], seen[1]);
+        }
+
+        model.discard(id);
+        assert_eq!(model.queue[0].saved, None);
+        let options = model.queue[0].options.clone().expect("opciones");
+        assert_eq!(pipeline::saved_job(&options), None);
+        assert!(shows(&frame(&ctx, &mut model), "Reintentar"));
+
+        // Sin nada guardado, se usan las opciones actuales.
+        model.requeue(id);
+        assert_eq!(model.queue[0].options, None);
     }
 
     #[test]

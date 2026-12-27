@@ -400,8 +400,24 @@ pub(crate) fn probe_entries(
     stream: &str,
     entries: &str,
 ) -> anyhow::Result<HashMap<String, String>> {
+    probe_entries_with(ffprobe, input, stream, entries, &[])
+}
+
+/// Igual que [`probe_entries`], con los argumentos adicionales `extra`.
+///
+/// # Errores
+///
+/// Los mismos que [`probe_entries`].
+pub(crate) fn probe_entries_with(
+    ffprobe: &Path,
+    input: &Path,
+    stream: &str,
+    entries: &str,
+    extra: &[&str],
+) -> anyhow::Result<HashMap<String, String>> {
     let output = command(ffprobe)
         .args(["-v", "error", "-select_streams", stream])
+        .args(extra)
         .args(["-show_entries", entries])
         .args(["-of", "default=noprint_wrappers=0"])
         .arg(input)
