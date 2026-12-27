@@ -14,6 +14,7 @@ pub mod gui;
 pub mod pipeline;
 pub mod resume;
 pub mod tools;
+pub mod tracks;
 
 /// Indica si el binario se compiló con la interfaz gráfica.
 pub const GUI_HABILITADA: bool = cfg!(feature = "gui");

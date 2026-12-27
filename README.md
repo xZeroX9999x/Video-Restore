@@ -12,7 +12,7 @@ defecto la salida es `<nombre>_restaurado.mp4`, junto a la entrada.
 ## Etapas
 
 1. **Análisis** de la entrada y detección de motores y encoder.
-2. **Audio:** filtro paso alto, reducción de ruido, compresión y normalización a
+2. **Audio** (todas las pistas, una a una): filtro paso alto, reducción de ruido, compresión y normalización a
    -16 LUFS.
 3. **Vídeo, por segmentos** de 30 s para no llenar el disco:
    - limpieza previa: desentrelazado, deblock, deflicker, reducción de ruido,
@@ -21,7 +21,8 @@ defecto la salida es `<nombre>_restaurado.mp4`, junto a la entrada.
      sin Real-ESRGAN se escala con Lanczos;
    - acabado: escalado, nitidez, color y grano fino;
    - codificación con NVENC, AMF o QSV si funcionan, o con `libx264`/`libx265`.
-4. **Unión** de los segmentos y el audio, y verificación del resultado.
+4. **Unión** de los segmentos, el audio y los subtítulos, y verificación del
+   resultado.
 
 ## Inicio rápido en Windows
 
@@ -110,6 +111,22 @@ Si cambias el vídeo o las opciones, empieza un trabajo nuevo. Si cambia el
 codificador o el motor de IA disponible, el programa avisa y se detiene en lugar
 de mezclar segmentos distintos.
 
+## Pistas de audio y subtítulos
+
+Se conservan todas las pistas de audio, restauradas, y los subtítulos incluidos
+en el vídeo, con su idioma, título y marcas (predeterminada, forzados...). Los
+subtítulos dependen del formato de salida:
+
+| Subtítulos | MP4 | MKV |
+| --- | --- | --- |
+| SRT, WebVTT, texto de MP4 | Sí | Sí |
+| ASS/SSA | Sin estilos | Sí, con sus fuentes |
+| De imagen: PGS, DVD, DVB | No | Sí |
+
+El programa avisa de lo que se pierde. Para salida MKV, elige el formato en la
+ventana o usa `-o nombre.mkv`. Si una pista de audio adicional o los subtítulos
+no se pueden procesar, se omiten con un aviso.
+
 ## Presets
 
 | Preset | Qué hace | Modelo de IA | Lentitud con IA |
@@ -175,7 +192,9 @@ películas reales.
 
 ## Límites y problemas conocidos
 
-- Solo se conserva la primera pista de audio; los subtítulos se pierden.
+- Los archivos de subtítulos sueltos junto al vídeo no se incorporan; los
+  subtítulos ocultos (CEA-608) y el teletexto se pierden.
+- Con varias pistas, el audio tarda proporcionalmente más.
 - Al reanudar se repite el segmento que estaba a medias.
 - Solo se desentrelaza si el vídeo está marcado como entrelazado.
 - Con IA una película puede tardar muchas horas o días.

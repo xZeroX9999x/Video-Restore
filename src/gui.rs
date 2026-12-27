@@ -20,6 +20,7 @@ use crate::encoder::Codec;
 use crate::filters::{Preset, Upscale};
 use crate::pipeline::{self, Event, Options, Progress, SavedJob};
 use crate::tools::Toolbox;
+use crate::tracks::Container;
 
 /// Título de la ventana.
 const TITLE: &str = "vidrestore-rs";
@@ -170,6 +171,7 @@ struct Settings {
     upscale: Upscale,
     double_fps: bool,
     codec: Codec,
+    container: Container,
     use_ai: bool,
 }
 
@@ -181,6 +183,7 @@ impl Default for Settings {
             upscale: options.upscale,
             double_fps: options.double_fps,
             codec: options.codec,
+            container: options.container,
             use_ai: options.use_ai,
         }
     }
@@ -193,6 +196,7 @@ impl Settings {
             upscale: self.upscale,
             double_fps: self.double_fps && self.use_ai,
             codec: self.codec,
+            container: self.container,
             use_ai: self.use_ai,
             ..Options::new(input)
         }
@@ -689,6 +693,13 @@ fn draw_settings(settings: &mut Settings, ui: &mut egui::Ui) {
         ui.radio_value(&mut settings.codec, Codec::Hevc, "HEVC");
     });
     ui.horizontal(|ui| {
+        ui.label("Formato:");
+        ui.radio_value(&mut settings.container, Container::Mp4, "MP4")
+            .on_hover_text("El más compatible.");
+        ui.radio_value(&mut settings.container, Container::Mkv, "MKV")
+            .on_hover_text("Conserva todos los subtítulos y sus estilos.");
+    });
+    ui.horizontal(|ui| {
         ui.checkbox(&mut settings.use_ai, "Usar IA");
         ui.add_enabled_ui(settings.use_ai, |ui| {
             ui.checkbox(&mut settings.double_fps, "Duplicar FPS (RIFE)");
@@ -873,6 +884,18 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         Err(Cancelled.into())
+    }
+
+    #[test]
+    fn las_opciones_llevan_el_formato() {
+        let mut settings = Settings::default();
+        let input = Path::new("a.avi");
+        assert_eq!(settings.options(input).container, Container::Mp4);
+
+        settings.container = Container::Mkv;
+
+        assert_eq!(settings.options(input).container, Container::Mkv);
+        assert_eq!(settings.options(input).output, None);
     }
 
     #[test]
@@ -1071,7 +1094,10 @@ mod tests {
         });
         let shows = |found: &[String], text: &str| found.iter().any(|t| t.contains(text));
 
-        assert!(shows(&frame(&ctx, &mut model), "Arrastra"));
+        let found = frame(&ctx, &mut model);
+        for text in ["Arrastra", "Formato", "MP4", "MKV"] {
+            assert!(shows(&found, text), "{text}: {found:?}");
+        }
         model.add("uno/a.avi".into());
         model.add("dos/a.avi".into());
         assert!(shows(&frame(&ctx, &mut model), "En espera"));

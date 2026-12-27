@@ -13,6 +13,7 @@
 - `ai.rs`: Real-ESRGAN y RIFE vía Vulkan, con fallback Lanczos.
 - `encoder.rs`: detección de encoders GPU, con fallback CPU.
 - `pipeline.rs`: orquestación de etapas, ensamblaje final y progreso.
+- `tracks.rs`: etiquetas de las pistas y plan de subtítulos según el contenedor.
 - `gui.rs`: interfaz `eframe`/`egui`, solo con la feature `gui`.
 
 ## Entorno de Desarrollo
@@ -42,6 +43,8 @@
 - [x] `T3.2`: Implementar `src/pipeline.rs` y `src/cli.rs` uniendo las 5 etapas, ensamblaje final `concat` + audio y reporte de progreso estructurado (porcentaje por chunk y ETA).
 
 - [x] `T3.3` (añadida a petición del usuario, 2026-12-27): Reanudar trabajos interrumpidos. Carpeta de trabajo persistente con manifiesto y segmentos verificados (`src/resume.rs`), opción `--restart` y controles en la GUI.
+
+- [x] `T3.4` (añadida a petición del usuario, 2026-12-27): Conservar todas las pistas de audio (restauradas una a una) y los subtítulos (`src/tracks.rs`), con idioma, título y marcas. Formato MP4/MKV elegible en la ventana.
 
 ### Fase 4 — Experiencia Windows (GUI + Portabilidad)
 - [x] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
@@ -115,3 +118,8 @@
 - `src/resume.rs`: carpeta `.vidrestore-<hash>` con manifiesto, bloqueo y segmentos verificados. `--restart` en la CLI; Reanudar y Descartar en la GUI.
 - Probado matando el proceso con SIGKILL tras 2 de 6 segmentos: reanuda y el resultado es idéntico byte a byte al de una ejecución sin cortes. Gates, clippy (también Windows y Android) y 112 tests pasan.
 - Si cambian los filtros o la codificación hay que subir `FORMAT_VERSION`. Sin probar: reanudar con IA real y en Windows.
+
+### 2026-12-27 — T3.4
+- `src/tracks.rs`, `audio_NN.m4a` por pista y selector «Formato» (`Options.container`). El contenedor no forma parte de la identidad del trabajo: se puede reanudar cambiando de MP4 a MKV.
+- Gates, clippy y 126 tests pasan (con ffmpeg real). Comprobado a mano desde la CLI: capítulos, adjuntos, pista de subtítulos vacía, textos espaciados, TS con dos audios y PGS sintético.
+- Sin probar: el selector en Windows y subtítulos de DVD/DVB reales. Un trabajo guardado con la versión anterior conserva los segmentos y rehace el audio.

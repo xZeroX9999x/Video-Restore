@@ -1,6 +1,6 @@
-//! Restauración de la pista de audio.
+//! Restauración de las pistas de audio.
 //!
-//! El audio se restaura entero en una sola ejecución, no por segmentos como el
+//! Cada pista se restaura entera en una sola ejecución, no por segmentos como el
 //! vídeo, para no crear cortes en las uniones (los filtros adaptativos y la
 //! normalización necesitan continuidad).
 //!
@@ -17,6 +17,7 @@ use anyhow::Context;
 
 use crate::filters::Preset;
 use crate::tools;
+use crate::tracks::{self, Tags};
 
 /// Objetivo de sonoridad de `loudnorm`, común a las dos pasadas.
 const LOUDNORM: &str = "loudnorm=I=-16:TP=-1.5:LRA=11";
@@ -24,9 +25,13 @@ const LOUDNORM: &str = "loudnorm=I=-16:TP=-1.5:LRA=11";
 /// Tiempo sin avance tras el que se da por colgada la medición.
 const MEASURE_STALL: Duration = Duration::from_secs(120);
 
-/// Datos de la primera pista de audio.
+/// Datos de una pista de audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioInfo {
+    /// `N` de `a:N` en la entrada.
+    pub position: usize,
+    /// Metadatos.
+    pub tags: Tags,
     /// Nombre del códec según `ffprobe`.
     pub codec: String,
     /// Frecuencia de muestreo en Hz.
@@ -43,22 +48,44 @@ impl AudioInfo {
     /// Falla si `ffprobe` no puede analizar el archivo o si la pista no indica
     /// canales y frecuencia válidos.
     pub fn probe(ffprobe: &Path, input: &Path) -> anyhow::Result<Option<Self>> {
-        let entries = tools::probe_entries(
-            ffprobe,
-            input,
-            "a:0",
-            "stream=codec_name,sample_rate,channels",
-        )?;
-        Self::from_entries(&entries)
-            .with_context(|| format!("no se puede restaurar el audio de {}", input.display()))
+        Self::probe_all(ffprobe, input)?
+            .into_iter()
+            .next()
+            .transpose()
     }
 
-    /// Construye los datos a partir de las entradas de `ffprobe`.
-    fn from_entries(entries: &HashMap<String, String>) -> anyhow::Result<Option<Self>> {
-        if !entries.keys().any(|key| key.starts_with("stream.")) {
-            return Ok(None);
-        }
+    /// Analiza todas las pistas de audio de `input`, por orden; cada una falla
+    /// por separado si no indica canales y frecuencia válidos.
+    ///
+    /// # Errores
+    ///
+    /// Falla si `ffprobe` no puede analizar el archivo.
+    pub fn probe_all(ffprobe: &Path, input: &Path) -> anyhow::Result<Vec<anyhow::Result<Self>>> {
+        let entries = format!(
+            "stream=index,codec_name,sample_rate,channels{}",
+            tracks::ENTRIES
+        );
+        let streams = tools::probe_streams(ffprobe, input, "a", &entries)?;
 
+        Ok(streams
+            .iter()
+            .enumerate()
+            .map(|(position, entries)| {
+                Self::from_entries(position, entries).with_context(|| {
+                    let input = input.display();
+                    if position == 0 {
+                        format!("no se puede restaurar el audio de {input}")
+                    } else {
+                        let number = position + 1;
+                        format!("no se puede restaurar la pista de audio {number} de {input}")
+                    }
+                })
+            })
+            .collect())
+    }
+
+    /// Construye los datos a partir de las entradas de `ffprobe` de un flujo.
+    fn from_entries(position: usize, entries: &HashMap<String, String>) -> anyhow::Result<Self> {
         let positive = |key: &str| {
             entries
                 .get(key)
@@ -71,13 +98,15 @@ impl AudioInfo {
             anyhow::bail!("la pista de audio no indica canales y frecuencia válidos");
         };
 
-        Ok(Some(Self {
+        Ok(Self {
+            position,
+            tags: Tags::from_entries(entries),
             codec: entries
                 .get("stream.codec_name")
                 .map_or_else(|| "unknown".to_string(), Clone::clone),
             sample_rate,
             channels,
-        }))
+        })
     }
 }
 
@@ -176,7 +205,7 @@ pub fn measure_chain(preset: Preset, channels: u32) -> String {
     )
 }
 
-/// Mide la sonoridad de la primera pista de audio de `input`.
+/// Mide la sonoridad de la pista de audio `a:position` de `input`.
 ///
 /// Devuelve `None` si la pista es silencio.
 ///
@@ -188,6 +217,7 @@ pub fn measure_chain(preset: Preset, channels: u32) -> String {
 pub fn measure(
     ffmpeg: &Path,
     input: &Path,
+    position: usize,
     preset: Preset,
     channels: u32,
     cancel: &AtomicBool,
@@ -203,7 +233,7 @@ pub fn measure(
         .arg(&progress)
         .arg("-i")
         .arg(input)
-        .args(["-map", "0:a:0", "-vn", "-sn", "-dn"])
+        .args(["-map", &format!("0:a:{position}"), "-vn", "-sn", "-dn"])
         .args(["-af", &measure_chain(preset, channels)])
         .args(["-f", "null", "-"]);
     let (_, stderr) = tools::run_with_progress(
@@ -392,22 +422,30 @@ mod tests {
 
     #[test]
     fn datos_de_la_pista() {
-        let info = AudioInfo::from_entries(&entries(&[
-            ("stream.codec_name", "ac3"),
-            ("stream.sample_rate", "48000"),
-            ("stream.channels", "6"),
-        ]))
+        let info = AudioInfo::from_entries(
+            1,
+            &entries(&[
+                ("stream.codec_name", "ac3"),
+                ("stream.sample_rate", "48000"),
+                ("stream.channels", "6"),
+                ("stream.TAG:language", "spa"),
+            ]),
+        )
         .expect("pista válida");
 
         assert_eq!(
             info,
-            Some(AudioInfo {
+            AudioInfo {
+                position: 1,
+                tags: Tags {
+                    language: Some("spa".to_string()),
+                    ..Tags::default()
+                },
                 codec: "ac3".to_string(),
                 sample_rate: 48000,
                 channels: 6,
-            })
+            }
         );
-        assert_eq!(AudioInfo::from_entries(&entries(&[])).ok(), Some(None));
     }
 
     #[test]
@@ -422,7 +460,7 @@ mod tests {
             ],
         ] {
             assert!(
-                AudioInfo::from_entries(&entries(&pairs)).is_err(),
+                AudioInfo::from_entries(0, &entries(&pairs)).is_err(),
                 "{pairs:?}"
             );
         }
@@ -490,7 +528,7 @@ mod tests {
 
             for preset in Preset::ALL {
                 let cancel = AtomicBool::new(false);
-                let measured = measure(&toolbox.ffmpeg, &input, preset, channels, &cancel)
+                let measured = measure(&toolbox.ffmpeg, &input, 0, preset, channels, &cancel)
                     .expect("medir")
                     .expect("no es silencio");
                 let output = tmp.path().join(format!("{preset}-{channels}.m4a"));
@@ -554,7 +592,7 @@ mod tests {
 
         for preset in Preset::ALL {
             let cancel = AtomicBool::new(false);
-            let measured = measure(&toolbox.ffmpeg, &input, preset, 1, &cancel).expect("medir");
+            let measured = measure(&toolbox.ffmpeg, &input, 0, preset, 1, &cancel).expect("medir");
             assert_eq!(measured, None, "{preset}");
 
             let output = tmp.path().join(format!("{preset}.m4a"));
