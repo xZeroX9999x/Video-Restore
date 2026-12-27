@@ -103,6 +103,11 @@ impl FrameRate {
     pub fn den(self) -> u32 {
         self.den
     }
+
+    /// Instante, en segundos, en el que empieza el fotograma `frame`.
+    pub fn seconds_at(self, frame: u64) -> f64 {
+        frame as f64 * f64::from(self.den) / f64::from(self.num)
+    }
 }
 
 impl fmt::Display for FrameRate {
@@ -250,7 +255,10 @@ pub fn output_size(width: u32, height: u32, output: Upscale) -> anyhow::Result<(
 }
 
 /// Cadena de pre-limpieza, previa a la IA, con salida a FPS constante.
-pub fn pre_clean_chain(preset: Preset, fps: FrameRate) -> String {
+///
+/// `start_frame` es el primer fotograma del segmento: ancla la rejilla CFR a su
+/// instante y descarta los fotogramas del margen previo.
+pub fn pre_clean_chain(preset: Preset, fps: FrameRate, start_frame: u64) -> String {
     let p = preset.params();
     let [luma_spatial, chroma_spatial, luma_tmp, chroma_tmp] = p.hqdn3d;
     let filter = p.deblock_filter;
@@ -269,7 +277,10 @@ pub fn pre_clean_chain(preset: Preset, fps: FrameRate) -> String {
         format!("atadenoise=0a={a0}:0b={b0}:1a={ca}:1b={cb}:2a={ca}:2b={cb}:s={size}"),
         format!("hqdn3d={luma_spatial}:{chroma_spatial}:{luma_tmp}:{chroma_tmp}"),
         format!("gradfun=strength={}:radius=16", p.gradfun_strength),
-        format!("fps=fps={fps}"),
+        format!(
+            "fps=fps={fps}:start_time={:.6}",
+            fps.seconds_at(start_frame)
+        ),
     ]
     .join(",")
 }
@@ -330,7 +341,7 @@ mod tests {
     fn orden_de_los_filtros() {
         for preset in Preset::ALL {
             assert_eq!(
-                names(&pre_clean_chain(preset, fps())),
+                names(&pre_clean_chain(preset, fps(), 0)),
                 [
                     "bwdif",
                     "deblock",
@@ -353,14 +364,14 @@ mod tests {
     #[test]
     fn cadenas_completas_de_nuclear() {
         assert_eq!(
-            pre_clean_chain(Preset::Nuclear, fps()),
+            pre_clean_chain(Preset::Nuclear, fps(), 900),
             "bwdif=mode=send_frame:parity=auto:deint=interlaced,\
              deblock=filter=strong:block=8:alpha=0.2:beta=0.12:gamma=0.12:delta=0.12,\
              deflicker=size=5:mode=am,\
              atadenoise=0a=0.05:0b=0.15:1a=0.06:1b=0.2:2a=0.06:2b=0.2:s=13,\
              hqdn3d=7:5:9:7,\
              gradfun=strength=3.5:radius=16,\
-             fps=fps=30000/1001"
+             fps=fps=30000/1001:start_time=30.030000"
         );
         assert_eq!(
             master_chain(Preset::Nuclear, 1440, 1080),
@@ -377,7 +388,7 @@ mod tests {
     #[test]
     fn la_intensidad_crece_con_el_preset() {
         let values = Preset::ALL.map(|preset| {
-            let pre = pre_clean_chain(preset, fps());
+            let pre = pre_clean_chain(preset, fps(), 0);
             let master = master_chain(preset, 640, 480);
             [
                 value_after(&pre, ":alpha="),
@@ -465,7 +476,7 @@ mod tests {
         for preset in Preset::ALL {
             let chain = format!(
                 "{},{}",
-                pre_clean_chain(preset, fps),
+                pre_clean_chain(preset, fps, 0),
                 master_chain(preset, 640, 480)
             );
             let output = std::process::Command::new(&toolbox.ffmpeg)

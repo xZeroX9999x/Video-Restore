@@ -1,11 +1,15 @@
-//! Detección de los binarios externos que usa la restauración.
+//! Detección y ejecución de los binarios externos que usa la restauración.
 //!
 //! Cada herramienta se busca, en este orden, en la carpeta `bin/` situada junto
 //! al ejecutable, en `./bin` del directorio actual y en el `PATH`.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::{self, PathBuf};
+use std::path::{self, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::Context;
 
 /// Binario externo que puede usar el programa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,6 +125,103 @@ impl Toolbox {
     }
 }
 
+/// Prepara una invocación de `program` sin entrada estándar ni consola.
+pub(crate) fn command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.stdin(Stdio::null());
+
+    // Evita que la interfaz gráfica abra una consola por cada proceso.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    command
+}
+
+/// Consulta con `ffprobe` las entradas `entries` de los flujos `stream`.
+///
+/// Las claves devueltas llevan el prefijo de su sección (`stream.width`,
+/// `format.duration`). Los valores `N/A` se omiten.
+///
+/// # Errores
+///
+/// Falla si `ffprobe` no se puede ejecutar o si termina con error.
+pub(crate) fn probe_entries(
+    ffprobe: &Path,
+    input: &Path,
+    stream: &str,
+    entries: &str,
+) -> anyhow::Result<HashMap<String, String>> {
+    let output = command(ffprobe)
+        .args(["-v", "error", "-select_streams", stream])
+        .args(["-show_entries", entries])
+        .args(["-of", "default=noprint_wrappers=0"])
+        .arg(input)
+        .output()
+        .with_context(|| {
+            format!(
+                "no se pudo ejecutar {} para analizar {}",
+                ffprobe.display(),
+                input.display()
+            )
+        })?;
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "{} no pudo analizar {} ({}): {}",
+            ffprobe.display(),
+            input.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    Ok(parse_sections(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Extrae las claves de las secciones `[STREAM]` y `[FORMAT]` de `ffprobe`.
+///
+/// Si una clave se repite (los TS listan el flujo dos veces) se conserva la
+/// primera.
+fn parse_sections(output: &str) -> HashMap<String, String> {
+    // Pila de secciones abiertas: pueden anidarse (p. ej. en `[PROGRAM]`).
+    let mut open: Vec<&str> = Vec::new();
+    let mut entries = HashMap::new();
+
+    for line in output.lines().map(str::trim) {
+        if let Some(tag) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            if tag.starts_with('/') {
+                open.pop();
+            } else {
+                open.push(tag);
+            }
+            continue;
+        }
+
+        let prefix = match open.last() {
+            Some(&"STREAM") => "stream",
+            Some(&"FORMAT") => "format",
+            _ => continue,
+        };
+        if let Some((key, value)) = line.split_once('=')
+            && value != "N/A"
+        {
+            entries
+                .entry(format!("{prefix}.{key}"))
+                .or_insert_with(|| value.to_string());
+        }
+    }
+
+    entries
+}
+
 /// Devuelve la ruta absoluta del primer candidato válido de `tool`.
 fn find_tool(tool: Tool, bin_dirs: &[PathBuf], path_dirs: &[PathBuf]) -> Option<PathBuf> {
     let file_name = tool.file_name();
@@ -161,7 +262,44 @@ fn has_exec_permission(_meta: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+
+    #[test]
+    fn parsea_las_secciones_con_prefijo() {
+        let entries =
+            parse_sections("[STREAM]\nwidth=720\n[/STREAM]\n[FORMAT]\nduration=10.5\n[/FORMAT]\n");
+
+        assert_eq!(
+            entries,
+            HashMap::from([
+                ("stream.width".to_string(), "720".to_string()),
+                ("format.duration".to_string(), "10.5".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn ignora_otras_secciones_y_conserva_la_primera_clave() {
+        let entries = parse_sections(
+            "[PROGRAM]\nnb_streams=1\n[STREAM]\nwidth=720\n[/STREAM]\n[/PROGRAM]\n\
+             [STREAM]\nwidth=999\n[SIDE_DATA]\nrotation=90\n[/SIDE_DATA]\nheight=480\n[/STREAM]\n",
+        );
+
+        assert_eq!(
+            entries,
+            HashMap::from([
+                ("stream.width".to_string(), "720".to_string()),
+                ("stream.height".to_string(), "480".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn omite_los_valores_no_disponibles() {
+        let entries = parse_sections("[STREAM]\nduration=N/A\nwidth=2\n[/STREAM]\n");
+
+        assert!(!entries.contains_key("stream.duration"));
+        assert!(entries.contains_key("stream.width"));
+    }
 
     /// Crea un archivo ejecutable para `tool` dentro de `dir`.
     fn create_tool(dir: &Path, tool: Tool) -> PathBuf {

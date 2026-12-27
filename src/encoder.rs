@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
+use crate::tools;
+
 /// Tiempo máximo de la codificación de prueba.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -211,20 +213,10 @@ fn probe(ffmpeg: &Path, encoder: Encoder) -> bool {
     }
 }
 
-/// Prepara una invocación de `ffmpeg` sin entrada estándar ni consola.
+/// Prepara una invocación de `ffmpeg` sin la cabecera informativa.
 fn ffmpeg_command(ffmpeg: &Path) -> Command {
-    let mut command = Command::new(ffmpeg);
-    command.arg("-hide_banner").stdin(Stdio::null());
-
-    // Evita que la interfaz gráfica abra una consola por cada proceso.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
+    let mut command = tools::command(ffmpeg);
+    command.arg("-hide_banner");
     command
 }
 

@@ -1,7 +1,7 @@
 # STATE.md — Seguimiento persistente de `vidrestore-rs`
 
-**Estado Global:** `FASE 2 - EN CURSO`
-**Tarea Activa:** `T2.2`
+**Estado Global:** `FASE 3 - PENDIENTE`
+**Tarea Activa:** `T3.1`
 
 ## Decisiones de Arquitectura
 
@@ -35,7 +35,7 @@
 
 ### Fase 2 — Filtros Agresivos, Audio y Segmentación
 - [x] `T2.1`: Implementar `src/filters.rs` con presets `Balanced`, `Aggressive` y `Nuclear` (pre-limpieza y post-masterización anti-plástico con supersampling 4x a 2x y grano orgánico).
-- [ ] `T2.2`: Implementar `src/audio.rs` (restauración de audio y sondeo de pista) y `src/chunker.rs` (sondeo de FPS vía `ffprobe` y segmentación CFR segura por bloques de N segundos).
+- [x] `T2.2`: Implementar `src/audio.rs` (restauración de audio y sondeo de pista) y `src/chunker.rs` (sondeo de FPS vía `ffprobe` y segmentación CFR segura por bloques de N segundos).
 
 ### Fase 3 — Motor IA Vulkan y Orquestador de Pipeline
 - [ ] `T3.1`: Implementar `src/ai.rs` (extracción de frames, ejecución de Real-ESRGAN y RIFE con borrado inmediato de temporales por segmento y fallback Lanczos).
@@ -74,3 +74,8 @@
 - `src/filters.rs`: presets, `FrameRate`, `Upscale`, `output_size`, `pre_clean_chain` y `master_chain`; `Preset::ai_factor` decide el supersampling 4x a 2x.
 - Gates, clippy y 26 tests pasan. En un clip sintético MPEG-2 de 320x240, la pre-limpieza sube SSIM de 0,826 a 0,854 / 0,874 / 0,887 (balanced / aggressive / nuclear); la salida es reproducible.
 - Para T3.x: conservar el SAR en píxeles no cuadrados (DVD) al pasar por PNG; `bwdif` solo actúa si el video está marcado como entrelazado. Falta probar con video real.
+
+### 2026-12-27 — T2.2
+- `src/chunker.rs`: `-ss` directo pierde fotogramas en MPG/TS; se salta 10 s antes y se recorta con `fps=...:start_time`. Los segmentos coinciden fotograma a fotograma con el video continuo (MKV, MP4, MPG, TS).
+- `src/audio.rs`: audio entero en dos pasadas (`measure` y `restore_chain`) a -16 LUFS. El AAC de ffmpeg 9.1 puede colgarse con su coder por defecto: usar siempre `encode_args` (`-aac_coder fast`).
+- Para T3.x: con `-copyts` cada segmento empieza en su instante absoluto (normalizar con `setpts=PTS-STARTPTS` si se codifica); vigilar los procesos de ffmpeg que dejen de avanzar y cerrarlos con kill (el cuelgue ignora SIGTERM). Los tests con `--include-ignored` tardan unos 45 s.
