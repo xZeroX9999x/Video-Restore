@@ -1,7 +1,7 @@
 # STATE.md — Seguimiento persistente de `vidrestore-rs`
 
 **Estado Global:** `FASE 2 - EN CURSO`
-**Tarea Activa:** `T2.1`
+**Tarea Activa:** `T2.2`
 
 ## Decisiones de Arquitectura
 
@@ -34,7 +34,7 @@
 - [x] `T1.2`: Implementar `src/encoder.rs` para detectar encoders por hardware disponibles (`h264_nvenc`, `hevc_nvenc`, `h264_amf`, `hevc_amf`, `h264_qsv`, `hevc_qsv`) con fallback seguro a `libx264`/`libx265`.
 
 ### Fase 2 — Filtros Agresivos, Audio y Segmentación
-- [ ] `T2.1`: Implementar `src/filters.rs` con presets `Balanced`, `Aggressive` y `Nuclear` (pre-limpieza y post-masterización anti-plástico con supersampling 4x a 2x y grano orgánico).
+- [x] `T2.1`: Implementar `src/filters.rs` con presets `Balanced`, `Aggressive` y `Nuclear` (pre-limpieza y post-masterización anti-plástico con supersampling 4x a 2x y grano orgánico).
 - [ ] `T2.2`: Implementar `src/audio.rs` (restauración de audio y sondeo de pista) y `src/chunker.rs` (sondeo de FPS vía `ffprobe` y segmentación CFR segura por bloques de N segundos).
 
 ### Fase 3 — Motor IA Vulkan y Orquestador de Pipeline
@@ -69,3 +69,8 @@
 - `src/encoder.rs`: `detect(ffmpeg, codec)` elige el primero que completa una codificación mínima (NVENC, AMF, QSV, CPU), con límite de 15 s por prueba.
 - Gates, clippy (Linux y Windows) y tests pasan; fallback a CPU comprobado con ffmpeg real. PENDIENTE: validar NVENC/AMF/QSV en un PC con Windows.
 - Idea para T5.1 (fuera del plan): `h264_mediacodec` codifica en este teléfono. Tests con ffmpeg real: `cargo test -- --include-ignored`.
+
+### 2026-12-27 — T2.1
+- `src/filters.rs`: presets, `FrameRate`, `Upscale`, `output_size`, `pre_clean_chain` y `master_chain`; `Preset::ai_factor` decide el supersampling 4x a 2x.
+- Gates, clippy y 26 tests pasan. En un clip sintético MPEG-2 de 320x240, la pre-limpieza sube SSIM de 0,826 a 0,854 / 0,874 / 0,887 (balanced / aggressive / nuclear); la salida es reproducible.
+- Para T3.x: conservar el SAR en píxeles no cuadrados (DVD) al pasar por PNG; `bwdif` solo actúa si el video está marcado como entrelazado. Falta probar con video real.

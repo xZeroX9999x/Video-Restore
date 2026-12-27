@@ -4,6 +4,7 @@
 //! sin la feature `gui` (modo headless, por ejemplo en Android ARM64).
 
 pub mod encoder;
+pub mod filters;
 pub mod tools;
 
 /// Indica si el binario se compiló con la interfaz gráfica.
