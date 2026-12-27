@@ -77,6 +77,7 @@ vidrestore-rs [OPCIONES] ENTRADA...
 | `--chunk-seconds N` | Duración de los segmentos, de 5 a 600 | `30` |
 | `--work-dir DIR` | Carpeta de temporales | la de la salida |
 | `--no-ai` | No usa los motores de IA | no |
+| `--restart` | Descarta el trabajo guardado y empieza de cero | no |
 | `-h`, `--help` | Muestra la ayuda | |
 | `-V`, `--version` | Muestra la versión | |
 
@@ -94,7 +95,20 @@ Ejemplos:
 ```
 
 El progreso se escribe en la salida de error y la ruta de cada resultado en la
-salida estándar. Ctrl+C cancela y borra los temporales (código de salida 130).
+salida estándar. Ctrl+C cancela (código de salida 130).
+
+### Reanudar un trabajo interrumpido
+
+Tras un corte, un fallo o una cancelación, repite la misma orden: el programa
+comprueba los segmentos terminados y continúa por el siguiente. En la ventana,
+usa «Reanudar» o vuelve a añadir el vídeo con las mismas opciones.
+
+El trabajo se guarda en una carpeta `.vidrestore-…` junto a la salida (o en
+`--work-dir`) si hay al menos un segmento terminado, y se borra al acabar bien.
+Ocupa espacio hasta entonces; para eliminarla usa «Descartar» o bórrala a mano.
+Si cambias el vídeo o las opciones, empieza un trabajo nuevo. Si cambia el
+codificador o el motor de IA disponible, el programa avisa y se detiene en lugar
+de mezclar segmentos distintos.
 
 ## Presets
 
@@ -162,7 +176,7 @@ películas reales.
 ## Límites y problemas conocidos
 
 - Solo se conserva la primera pista de audio; los subtítulos se pierden.
-- Un trabajo interrumpido no se puede reanudar: hay que empezar de nuevo.
+- Al reanudar se repite el segmento que estaba a medias.
 - Solo se desentrelaza si el vídeo está marcado como entrelazado.
 - Con IA una película puede tardar muchas horas o días.
 - `restaurar_nuclear.bat` no recibe bien una ruta que contiene `&` y no tiene

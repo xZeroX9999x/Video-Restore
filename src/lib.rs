@@ -12,6 +12,7 @@ pub mod filters;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod pipeline;
+pub mod resume;
 pub mod tools;
 
 /// Indica si el binario se compiló con la interfaz gráfica.

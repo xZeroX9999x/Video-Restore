@@ -10,7 +10,7 @@ use clap::{ArgAction, CommandFactory, Parser};
 
 use crate::encoder::Codec;
 use crate::filters::{Preset, Upscale};
-use crate::pipeline::{self, Event, Options, Progress};
+use crate::pipeline::{self, Event, Options, Progress, SavedJob};
 use crate::tools::{self, Toolbox};
 
 /// Código de salida tras una cancelación.
@@ -71,6 +71,10 @@ pub struct Cli {
     #[arg(long)]
     no_ai: bool,
 
+    /// Descarta el trabajo guardado y empieza de cero
+    #[arg(long)]
+    restart: bool,
+
     /// Muestra esta ayuda
     #[arg(short = 'h', long = "help", action = ArgAction::Help)]
     _help: Option<bool>,
@@ -114,6 +118,7 @@ impl Cli {
                 chunk_seconds: self.chunk_seconds,
                 work_dir: self.work_dir.clone(),
                 use_ai: !self.no_ai,
+                restart: self.restart,
                 ..Options::new(input)
             })
             .collect())
@@ -152,11 +157,13 @@ pub fn run() -> anyhow::Result<ExitCode> {
             }
             Err(error) if pipeline::is_cancelled(&error) => {
                 eprintln!("operación cancelada");
+                report_saved(options);
                 return Ok(ExitCode::from(EXIT_CANCELLED));
             }
             Err(error) => {
                 failed += 1;
                 eprintln!("error: {error:#}");
+                report_saved(options);
             }
         }
     }
@@ -171,7 +178,32 @@ pub fn run() -> anyhow::Result<ExitCode> {
     })
 }
 
-/// Hace que el primer Ctrl+C active [`CANCEL`], para borrar los temporales. El
+/// Avisa de que quedó trabajo guardado, si lo hay.
+fn report_saved(options: &Options) {
+    if let Some(job) = pipeline::saved_job(options) {
+        eprintln!("{}", saved_message(job, options.restart));
+    }
+}
+
+fn saved_message(job: SavedJob, restart: bool) -> String {
+    // Repetir con --restart descartaría lo guardado.
+    let order = if restart {
+        "la orden sin --restart"
+    } else {
+        "la misma orden"
+    };
+    format!(
+        "trabajo guardado: {} de {} segmentos. Repite {order} para continuar",
+        job.done, job.chunks
+    )
+}
+
+/// Aviso de que se continúa un trabajo anterior.
+pub(crate) fn resumed_message(done: usize, chunks: usize) -> String {
+    format!("reanudando: {done} de {chunks} segmentos ya terminados")
+}
+
+/// Hace que el primer Ctrl+C active [`CANCEL`], para terminar ordenadamente. El
 /// segundo termina el programa de inmediato.
 #[cfg(any(unix, windows))]
 fn handle_interrupt() {
@@ -244,6 +276,10 @@ impl Console {
                     sr_model.map_or("lanczos", |model| model.name()),
                     if interpolation { "sí" } else { "no" },
                 );
+            }
+            Event::Resumed { done, chunks } => {
+                self.clear_line();
+                eprintln!("{}", resumed_message(done, chunks));
             }
             Event::Warning(message) => {
                 self.clear_line();
@@ -373,6 +409,7 @@ mod tests {
             "--work-dir",
             "tmp",
             "--no-ai",
+            "--restart",
         ];
 
         let jobs = parse(&args).expect("válido").jobs().expect("coherente");
@@ -388,9 +425,28 @@ mod tests {
                 chunk_seconds: 10,
                 work_dir: Some("tmp".into()),
                 use_ai: false,
+                restart: true,
                 ..Options::new("a.avi")
             }]
         );
+    }
+
+    #[test]
+    fn mensajes_de_reanudacion() {
+        let job = SavedJob {
+            done: 34,
+            chunks: 240,
+        };
+
+        assert_eq!(
+            resumed_message(34, 240),
+            "reanudando: 34 de 240 segmentos ya terminados"
+        );
+        assert_eq!(
+            saved_message(job, false),
+            "trabajo guardado: 34 de 240 segmentos. Repite la misma orden para continuar"
+        );
+        assert!(saved_message(job, true).contains("sin --restart"));
     }
 
     #[test]
