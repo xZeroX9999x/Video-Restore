@@ -314,7 +314,8 @@ fn format_line(progress: &Progress) -> String {
     )
 }
 
-fn format_eta(eta: Option<Duration>) -> String {
+/// Duración como `hh:mm:ss`, o `--:--:--` si no se conoce.
+pub(crate) fn format_eta(eta: Option<Duration>) -> String {
     eta.map_or_else(
         || "--:--:--".to_string(),
         |eta| {

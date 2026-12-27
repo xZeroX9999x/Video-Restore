@@ -1,0 +1,920 @@
+//! Interfaz gráfica: soltar vídeos, elegir opciones y seguir el avance.
+//!
+//! El estado y su lógica ([`Model`]) no dependen de la ventana: la restauración
+//! se inyecta y corre en un hilo de trabajo que informa por un canal. El hilo de
+//! la interfaz solo consulta el canal sin bloquearse.
+
+use std::any::Any;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use eframe::egui;
+
+use crate::cli::format_eta;
+use crate::encoder::Codec;
+use crate::filters::{Preset, Upscale};
+use crate::pipeline::{self, Event, Options, Progress};
+use crate::tools::Toolbox;
+
+/// Título de la ventana.
+const TITLE: &str = "vidrestore-rs";
+
+/// Cada cuánto se repinta durante un trabajo, para el tiempo transcurrido.
+const TICK: Duration = Duration::from_millis(500);
+
+/// Función que restaura un vídeo.
+type Restore = Arc<
+    dyn Fn(&Options, &AtomicBool, &mut dyn FnMut(Event)) -> anyhow::Result<PathBuf> + Send + Sync,
+>;
+
+/// Pide que se repinte la interfaz.
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Abre la ventana y no vuelve hasta que se cierra.
+///
+/// # Errores
+///
+/// Falla si no se puede abrir la ventana, por ejemplo si no hay pantalla.
+pub fn run() -> anyhow::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(TITLE)
+            .with_inner_size([560.0, 620.0])
+            .with_min_inner_size([460.0, 520.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native(
+        TITLE,
+        options,
+        Box::new(|cc| {
+            // Solo con la ventana ya creada: antes, un error debe poder verse.
+            #[cfg(windows)]
+            release_own_console();
+            Ok(Box::new(App::new(&cc.egui_ctx)))
+        }),
+    )
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "no se pudo abrir la ventana: {error}. \
+             Usa la línea de órdenes: vidrestore-rs --help"
+        )
+    })
+}
+
+/// Suelta la consola si es solo de este proceso (se abrió con doble clic).
+#[cfg(windows)]
+fn release_own_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+
+    let mut processes = [0_u32; 2];
+    // SAFETY: `processes` es un búfer válido del tamaño que se indica, y
+    // `FreeConsole` no tiene requisitos. Con un solo proceso en la consola, no
+    // se le quita a nadie más.
+    unsafe {
+        if GetConsoleProcessList(processes.as_mut_ptr(), 2) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
+/// Restauración real, con los binarios detectados en el hilo de trabajo.
+fn restore_video(
+    options: &Options,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(Event),
+) -> anyhow::Result<PathBuf> {
+    let toolbox = Toolbox::detect()
+        .context(r"ejecuta scripts\setup_bins.ps1 -Download para descargar los binarios")?;
+    pipeline::run(&toolbox, options, cancel, on_event)
+}
+
+/// Aplicación de `eframe`.
+struct App {
+    model: Model,
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> Self {
+        let ctx = ctx.clone();
+        Self {
+            model: Model::new(
+                Arc::new(restore_video),
+                Arc::new(move || ctx.request_repaint()),
+            ),
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.model.poll();
+        if self.model.is_running() {
+            ctx.request_repaint_after(TICK);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        draw(&mut self.model, ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.model.shutdown();
+    }
+}
+
+/// Situación de un vídeo de la cola.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Status {
+    Waiting,
+    Processing,
+    /// Ruta del archivo creado.
+    Done(PathBuf),
+    /// Mensaje de error.
+    Failed(String),
+    Cancelled,
+}
+
+impl Status {
+    fn is_pending(&self) -> bool {
+        matches!(self, Status::Waiting | Status::Processing)
+    }
+}
+
+/// Vídeo de la cola.
+#[derive(Debug)]
+struct Item {
+    /// Identificador estable, también para los controles.
+    id: u64,
+    path: PathBuf,
+    status: Status,
+}
+
+/// Opciones elegidas en la ventana.
+#[derive(Debug, Clone, Copy)]
+struct Settings {
+    preset: Preset,
+    upscale: Upscale,
+    double_fps: bool,
+    codec: Codec,
+    use_ai: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let options = Options::new(PathBuf::new());
+        Self {
+            preset: options.preset,
+            upscale: options.upscale,
+            double_fps: options.double_fps,
+            codec: options.codec,
+            use_ai: options.use_ai,
+        }
+    }
+}
+
+impl Settings {
+    fn options(self, input: &Path) -> Options {
+        Options {
+            preset: self.preset,
+            upscale: self.upscale,
+            double_fps: self.double_fps && self.use_ai,
+            codec: self.codec,
+            use_ai: self.use_ai,
+            ..Options::new(input)
+        }
+    }
+}
+
+/// Mensaje del hilo de trabajo.
+enum Message {
+    Event(Event),
+    Finished(anyhow::Result<PathBuf>),
+}
+
+/// Trabajo en curso.
+struct Job {
+    /// Vídeo de la cola que se procesa.
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    messages: Receiver<Message>,
+    handle: JoinHandle<()>,
+    started: Instant,
+}
+
+/// Repinta al soltarse, también si el hilo termina por un pánico.
+struct WakeOnDrop(Wake);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Estado de la interfaz.
+struct Model {
+    queue: Vec<Item>,
+    next_id: u64,
+    settings: Settings,
+    job: Option<Job>,
+    /// Se pidió cancelar y el trabajo aún no ha terminado.
+    cancelling: bool,
+    /// Resumen del último análisis.
+    summary: Option<String>,
+    progress: Option<Progress>,
+    /// Avisos desde el último «Iniciar».
+    warnings: Vec<String>,
+    restore: Restore,
+    wake: Wake,
+}
+
+impl Model {
+    fn new(restore: Restore, wake: Wake) -> Self {
+        Self {
+            queue: Vec::new(),
+            next_id: 0,
+            settings: Settings::default(),
+            job: None,
+            cancelling: false,
+            summary: None,
+            progress: None,
+            warnings: Vec::new(),
+            restore,
+            wake,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    fn has_waiting(&self) -> bool {
+        self.queue.iter().any(|item| item.status == Status::Waiting)
+    }
+
+    fn has_finished(&self) -> bool {
+        self.queue.iter().any(|item| !item.status.is_pending())
+    }
+
+    /// Añade `path` a la cola, salvo que sea una carpeta o ya esté pendiente.
+    fn add(&mut self, path: PathBuf) {
+        let duplicate = self
+            .queue
+            .iter()
+            .any(|item| item.status.is_pending() && item.path == path);
+        if duplicate || path.is_dir() {
+            return;
+        }
+        self.queue.push(Item {
+            id: self.next_id,
+            path,
+            status: Status::Waiting,
+        });
+        self.next_id += 1;
+    }
+
+    /// Quita un vídeo que esté en espera.
+    fn remove(&mut self, id: u64) {
+        self.queue
+            .retain(|item| item.id != id || item.status != Status::Waiting);
+    }
+
+    fn clear_finished(&mut self) {
+        self.queue.retain(|item| item.status.is_pending());
+    }
+
+    /// Empieza a procesar la cola.
+    fn start(&mut self) {
+        if self.is_running() || !self.has_waiting() {
+            return;
+        }
+        self.warnings.clear();
+        self.start_next();
+    }
+
+    /// Lanza el primer vídeo en espera, si lo hay.
+    fn start_next(&mut self) {
+        let Some(item) = self
+            .queue
+            .iter_mut()
+            .find(|item| item.status == Status::Waiting)
+        else {
+            return;
+        };
+        self.summary = None;
+        self.progress = None;
+
+        let options = self.settings.options(&item.path);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, messages) = mpsc::channel();
+        let restore = Arc::clone(&self.restore);
+        let wake = Arc::clone(&self.wake);
+        let flag = Arc::clone(&cancel);
+        let spawned = thread::Builder::new()
+            .name("restauracion".to_string())
+            .spawn(move || {
+                // Declarado antes que `channel`: se suelta después, y la
+                // interfaz despierta con el canal ya cerrado.
+                let _wake_at_end = WakeOnDrop(Arc::clone(&wake));
+                let channel = sender;
+                let result = restore(&options, &flag, &mut |event| {
+                    // Sin receptor ya no hay a quién informar.
+                    let _ = channel.send(Message::Event(event));
+                    wake();
+                });
+                let _ = channel.send(Message::Finished(result));
+            });
+
+        match spawned {
+            Ok(handle) => {
+                item.status = Status::Processing;
+                self.job = Some(Job {
+                    id: item.id,
+                    cancel,
+                    messages,
+                    handle,
+                    started: Instant::now(),
+                });
+            }
+            Err(error) => {
+                item.status = Status::Failed(format!("no se pudo crear el hilo: {error}"));
+            }
+        }
+    }
+
+    /// Cancela el vídeo en curso y detiene la cola.
+    fn cancel(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Ordering::Relaxed);
+            self.cancelling = true;
+        }
+    }
+
+    /// Atiende los mensajes pendientes del hilo de trabajo, sin bloquearse.
+    fn poll(&mut self) {
+        loop {
+            let received = match &self.job {
+                Some(job) => job.messages.try_recv(),
+                None => return,
+            };
+            match received {
+                Ok(Message::Event(event)) => self.on_event(event),
+                Ok(Message::Finished(result)) => {
+                    let status = match result {
+                        Ok(output) => Status::Done(output),
+                        Err(error) if pipeline::is_cancelled(&error) => Status::Cancelled,
+                        Err(error) => Status::Failed(format!("{error:#}")),
+                    };
+                    // El hilo ya está terminando: no hace falta esperarlo.
+                    if let Some(job) = self.job.take() {
+                        self.finish(job.id, status);
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    // Canal cerrado sin resultado: el hilo sufrió un pánico.
+                    if let Some(job) = self.job.take() {
+                        let reason = match job.handle.join() {
+                            Err(payload) => panic_message(payload.as_ref()),
+                            Ok(()) => "terminó sin resultado".to_string(),
+                        };
+                        let status =
+                            Status::Failed(format!("fallo interno de la restauración: {reason}"));
+                        self.finish(job.id, status);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Anota el resultado y sigue con la cola, salvo si se canceló.
+    fn finish(&mut self, id: u64, status: Status) {
+        if let Some(item) = self.queue.iter_mut().find(|item| item.id == id) {
+            item.status = status;
+        }
+        self.progress = None;
+        if self.cancelling {
+            self.cancelling = false;
+        } else {
+            self.start_next();
+        }
+    }
+
+    fn on_event(&mut self, event: Event) {
+        match event {
+            Event::Started {
+                input_size,
+                output_size,
+                fps,
+                chunks,
+                encoder,
+                sr_model,
+                interpolation,
+            } => {
+                self.summary = Some(format!(
+                    "{}x{} -> {}x{} a {fps} fps · {chunks} segmentos · {} · SR: {} · interpolación: {}",
+                    input_size.0,
+                    input_size.1,
+                    output_size.0,
+                    output_size.1,
+                    encoder.ffmpeg_name(),
+                    sr_model.map_or("lanczos", |model| model.name()),
+                    if interpolation { "sí" } else { "no" },
+                ));
+            }
+            Event::Warning(message) => {
+                let name = self
+                    .job
+                    .as_ref()
+                    .and_then(|job| self.queue.iter().find(|item| item.id == job.id))
+                    .map(|item| file_name(&item.path))
+                    .unwrap_or_default();
+                self.warnings.push(format!("{name}: {message}"));
+            }
+            Event::Progress(progress) => self.progress = Some(progress),
+        }
+    }
+
+    /// Cancela y espera al hilo, para que borre sus temporales.
+    fn shutdown(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            // Un pánico al salir ya no se puede mostrar.
+            let _ = job.handle.join();
+        }
+    }
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Texto de un pánico.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "error desconocido".to_string())
+}
+
+/// Nombre del archivo para mostrar.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn preset_description(preset: Preset) -> &'static str {
+    match preset {
+        Preset::Balanced => "Limpieza moderada, para vídeos con defectos leves.",
+        Preset::Aggressive => "Limpieza fuerte, para vídeos de mala calidad.",
+        Preset::Nuclear => "Limpieza máxima, para material muy degradado.",
+    }
+}
+
+/// Dibuja un fotograma y aplica lo que pida el usuario.
+fn draw(model: &mut Model, ui: &mut egui::Ui) {
+    let dropped: Vec<PathBuf> = ui.input(|input| {
+        input
+            .raw
+            .dropped_files
+            .iter()
+            .map(|file| file.path().to_path_buf())
+            .collect()
+    });
+    for path in dropped {
+        model.add(path);
+    }
+
+    egui::Panel::bottom("botones").show(ui, |ui| draw_buttons(model, ui));
+    egui::CentralPanel::default().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("contenido")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                draw_drop_zone(ui);
+                ui.add_space(8.0);
+                let idle = !model.is_running();
+                ui.add_enabled_ui(idle, |ui| draw_settings(&mut model.settings, ui));
+                draw_progress(model, ui);
+                draw_queue(model, ui);
+                draw_warnings(&model.warnings, ui);
+            });
+    });
+}
+
+fn draw_buttons(model: &mut Model, ui: &mut egui::Ui) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let can_start = !model.is_running() && model.has_waiting();
+        if ui
+            .add_enabled(can_start, egui::Button::new("Iniciar"))
+            .clicked()
+        {
+            model.start();
+        }
+        let can_cancel = model.is_running() && !model.cancelling;
+        if ui
+            .add_enabled(can_cancel, egui::Button::new("Cancelar"))
+            .clicked()
+        {
+            model.cancel();
+        }
+        if ui
+            .add_enabled(
+                model.has_finished(),
+                egui::Button::new("Limpiar terminados"),
+            )
+            .clicked()
+        {
+            model.clear_finished();
+        }
+        if model.cancelling {
+            ui.label("Cancelando…");
+        }
+    });
+    ui.add_space(6.0);
+}
+
+fn draw_drop_zone(ui: &mut egui::Ui) {
+    let hovering = ui.input(|input| !input.raw.hovered_files.is_empty());
+    let visuals = ui.visuals();
+    let (stroke, fill, text) = if hovering {
+        (
+            egui::Stroke::new(3.0, visuals.selection.stroke.color),
+            visuals.selection.bg_fill,
+            "Suelta para añadir a la cola",
+        )
+    } else {
+        (
+            visuals.widgets.noninteractive.bg_stroke,
+            visuals.faint_bg_color,
+            "Arrastra aquí tus vídeos",
+        )
+    };
+    egui::Frame::group(ui.style())
+        .stroke(stroke)
+        .fill(fill)
+        .inner_margin(egui::Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| ui.heading(text));
+        });
+}
+
+fn draw_settings(settings: &mut Settings, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.label("Preset:");
+        egui::ComboBox::from_id_salt("preset")
+            .selected_text(settings.preset.name())
+            .show_ui(ui, |ui| {
+                for preset in Preset::ALL {
+                    ui.selectable_value(&mut settings.preset, preset, preset.name());
+                }
+            });
+    });
+    ui.label(preset_description(settings.preset));
+    if settings.preset != Preset::Balanced && settings.use_ai {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Con IA puede tardar muchas horas por película.",
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.label("Escala:");
+        ui.radio_value(&mut settings.upscale, Upscale::X2, "2x");
+        ui.radio_value(&mut settings.upscale, Upscale::X4, "4x");
+        ui.separator();
+        ui.label("Códec:");
+        ui.radio_value(&mut settings.codec, Codec::H264, "H.264");
+        ui.radio_value(&mut settings.codec, Codec::Hevc, "HEVC");
+    });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut settings.use_ai, "Usar IA");
+        ui.add_enabled_ui(settings.use_ai, |ui| {
+            ui.checkbox(&mut settings.double_fps, "Duplicar FPS (RIFE)");
+        });
+    });
+}
+
+fn draw_progress(model: &Model, ui: &mut egui::Ui) {
+    if model.summary.is_none() && !model.is_running() {
+        return;
+    }
+    ui.separator();
+    if let Some(summary) = &model.summary {
+        ui.label(summary);
+    }
+    let Some(job) = &model.job else {
+        return;
+    };
+    let progress = model.progress.as_ref();
+    let fraction = progress.map_or(0.0, |progress| progress.total_fraction);
+    ui.add(egui::ProgressBar::new(fraction as f32).show_percentage());
+    let segment = match progress {
+        Some(progress) if progress.chunk > 0 => {
+            format!("segmento {}/{} · ", progress.chunk, progress.chunks)
+        }
+        _ => String::new(),
+    };
+    ui.label(format!(
+        "{segment}fase: {}",
+        progress.map_or("preparación", |progress| progress.phase.name())
+    ));
+    ui.label(format!(
+        "Transcurrido {} · ETA {}",
+        format_eta(Some(job.started.elapsed())),
+        format_eta(progress.and_then(|progress| progress.eta))
+    ));
+}
+
+fn draw_queue(model: &mut Model, ui: &mut egui::Ui) {
+    if model.queue.is_empty() {
+        return;
+    }
+    ui.separator();
+    ui.strong("Cola");
+    let mut removed = None;
+    for item in &model.queue {
+        ui.push_id(item.id, |ui| {
+            ui.horizontal(|ui| {
+                if item.status == Status::Waiting && ui.small_button("Quitar").clicked() {
+                    removed = Some(item.id);
+                }
+                ui.add(egui::Label::new(file_name(&item.path)).truncate())
+                    .on_hover_text(item.path.display().to_string());
+            });
+            match &item.status {
+                Status::Waiting => ui.weak("En espera"),
+                Status::Processing => ui.label("Procesando…"),
+                Status::Done(output) => ui.label(format!("Terminado: {}", output.display())),
+                Status::Failed(message) => {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("Error: {message}"))
+                }
+                Status::Cancelled => ui.weak("Cancelado"),
+            };
+        });
+    }
+    if let Some(id) = removed {
+        model.remove(id);
+    }
+}
+
+fn draw_warnings(warnings: &[String], ui: &mut egui::Ui) {
+    if warnings.is_empty() {
+        return;
+    }
+    ui.separator();
+    ui.strong("Avisos");
+    egui::ScrollArea::vertical()
+        .id_salt("avisos")
+        .max_height(110.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for warning in warnings {
+                ui.colored_label(ui.visuals().warn_fg_color, warning);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::Encoder;
+    use crate::filters::FrameRate;
+    use crate::pipeline::Phase;
+    use crate::tools::Cancelled;
+
+    fn model(
+        restore: impl Fn(&Options, &AtomicBool, &mut dyn FnMut(Event)) -> anyhow::Result<PathBuf>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Model {
+        Model::new(Arc::new(restore), Arc::new(|| {}))
+    }
+
+    /// Atiende mensajes hasta que se cumpla `done`.
+    fn poll_until(model: &mut Model, done: impl Fn(&Model) -> bool) {
+        let start = Instant::now();
+        loop {
+            model.poll();
+            if done(model) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "sin respuesta");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn settle(model: &mut Model) {
+        poll_until(model, |model| !model.is_running());
+    }
+
+    fn statuses(model: &Model) -> Vec<Status> {
+        model.queue.iter().map(|item| item.status.clone()).collect()
+    }
+
+    /// Informa de todo tipo de eventos y espera a que se cancele.
+    fn until_cancelled(
+        _: &Options,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> anyhow::Result<PathBuf> {
+        on_event(Event::Started {
+            input_size: (640, 480),
+            output_size: (1280, 960),
+            fps: FrameRate::new(25, 1)?,
+            chunks: 4,
+            encoder: Encoder::Libx264,
+            sr_model: None,
+            interpolation: false,
+        });
+        on_event(Event::Warning("sin audio".to_string()));
+        on_event(Event::Progress(Progress {
+            phase: Phase::Encode,
+            chunk: 2,
+            chunks: 4,
+            chunk_fraction: 0.5,
+            total_fraction: 0.375,
+            elapsed: Duration::from_secs(9),
+            eta: Some(Duration::from_secs(15)),
+        }));
+        while !cancel.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(Cancelled.into())
+    }
+
+    #[test]
+    fn procesa_la_cola_y_sigue_tras_un_error() {
+        let mut model = model(|options, _, _| {
+            if options.input == Path::new("mala.avi") {
+                anyhow::bail!("archivo dañado");
+            }
+            Ok(options.input.with_extension("mp4"))
+        });
+        model.add("mala.avi".into());
+        model.add("buena.avi".into());
+
+        model.start();
+        settle(&mut model);
+
+        assert_eq!(
+            statuses(&model),
+            [
+                Status::Failed("archivo dañado".to_string()),
+                Status::Done("buena.mp4".into()),
+            ]
+        );
+        model.clear_finished();
+        assert!(model.queue.is_empty());
+    }
+
+    #[test]
+    fn cancelar_detiene_la_cola() {
+        let mut model = model(until_cancelled);
+        model.add("a.avi".into());
+        model.add("b.avi".into());
+
+        model.start();
+        model.cancel();
+        assert!(model.cancelling);
+        settle(&mut model);
+
+        assert_eq!(statuses(&model), [Status::Cancelled, Status::Waiting]);
+        assert!(!model.cancelling);
+    }
+
+    #[test]
+    fn un_panico_se_muestra_como_error() {
+        let mut model = model(|options, _, _| {
+            assert!(options.input != Path::new("a.avi"), "explosión");
+            Ok("b.mp4".into())
+        });
+        model.add("a.avi".into());
+        model.add("b.avi".into());
+
+        model.start();
+        settle(&mut model);
+
+        let statuses = statuses(&model);
+        assert!(
+            matches!(&statuses[0], Status::Failed(message) if message.contains("explosión")),
+            "{statuses:?}"
+        );
+        assert_eq!(statuses[1], Status::Done("b.mp4".into()));
+    }
+
+    #[test]
+    fn ignora_carpetas_y_duplicados_pendientes() {
+        let tmp = tempfile::tempdir().expect("directorio temporal");
+        let mut model = model(|_, _, _| Ok("salida.mp4".into()));
+
+        model.add(tmp.path().to_path_buf());
+        model.add("a.avi".into());
+        model.add("a.avi".into());
+        assert_eq!(model.queue.len(), 1);
+
+        model.start();
+        settle(&mut model);
+        // Ya terminado, se puede volver a añadir.
+        model.add("a.avi".into());
+        assert_eq!(model.queue.len(), 2);
+
+        let id = model.queue[1].id;
+        model.remove(model.queue[0].id);
+        assert_eq!(model.queue.len(), 2);
+        model.remove(id);
+        assert_eq!(model.queue.len(), 1);
+    }
+
+    #[test]
+    fn recoge_el_avance_y_los_avisos() {
+        let mut model = model(until_cancelled);
+        model.add("peli.avi".into());
+
+        model.start();
+        poll_until(&mut model, |model| model.progress.is_some());
+
+        let summary = model.summary.as_deref().expect("resumen");
+        assert!(summary.contains("640x480 -> 1280x960"), "{summary}");
+        assert!(summary.contains("lanczos"), "{summary}");
+        assert_eq!(model.warnings, ["peli.avi: sin audio"]);
+        assert_eq!(model.progress.map(|progress| progress.chunk), Some(2));
+        model.shutdown();
+        assert!(!model.is_running());
+    }
+
+    /// Textos pintados en `shape`.
+    fn texts(shape: &egui::Shape, found: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => found.push(text.galley.text().to_string()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, found)),
+            _ => {}
+        }
+    }
+
+    /// Dibuja dos fotogramas sin ventana y devuelve sus textos.
+    fn frame(ctx: &egui::Context, model: &mut Model) -> Vec<String> {
+        let mut found = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(560.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| draw(model, ui));
+            found.clear();
+            for clipped in &output.shapes {
+                texts(&clipped.shape, &mut found);
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(
+            !found.iter().any(|text| text.contains("use of")),
+            "ids duplicados: {found:?}"
+        );
+        found
+    }
+
+    #[test]
+    fn dibuja_los_estados_sin_ventana() {
+        let ctx = egui::Context::default();
+        let mut model = model(|options, cancel, on_event| {
+            until_cancelled(options, cancel, on_event)?;
+            Ok("salida.mp4".into())
+        });
+        let shows = |found: &[String], text: &str| found.iter().any(|t| t.contains(text));
+
+        assert!(shows(&frame(&ctx, &mut model), "Arrastra"));
+        model.add("uno/a.avi".into());
+        model.add("dos/a.avi".into());
+        assert!(shows(&frame(&ctx, &mut model), "En espera"));
+
+        model.start();
+        poll_until(&mut model, |model| model.progress.is_some());
+        assert!(shows(&frame(&ctx, &mut model), "segmento 2/4"));
+        model.cancel();
+        assert!(shows(&frame(&ctx, &mut model), "Cancelando"));
+        settle(&mut model);
+
+        model.queue[0].status = Status::Failed("fallo de prueba".to_string());
+        assert!(shows(&frame(&ctx, &mut model), "fallo de prueba"));
+    }
+}

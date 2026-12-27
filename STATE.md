@@ -1,7 +1,7 @@
 # STATE.md — Seguimiento persistente de `vidrestore-rs`
 
 **Estado Global:** `FASE 4 - EN CURSO`
-**Tarea Activa:** `T4.1`
+**Tarea Activa:** `T5.1` (`T4.2` espera la prueba en Windows)
 
 ## Decisiones de Arquitectura
 
@@ -42,7 +42,7 @@
 - [x] `T3.2`: Implementar `src/pipeline.rs` y `src/cli.rs` uniendo las 5 etapas, ensamblaje final `concat` + audio y reporte de progreso estructurado (porcentaje por chunk y ETA).
 
 ### Fase 4 — Experiencia Windows (GUI + Portabilidad)
-- [ ] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
+- [x] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
 - [ ] `T4.2`: Crear script `restaurar_nuclear.bat` (drag & drop rápido sin GUI) y `scripts/setup_bins.ps1` para verificar o guiar la descarga de `ffmpeg`, `realesrgan-ncnn-vulkan` y `rife-ncnn-vulkan` en `./bin/`.
 
 ### Fase 5 — Variante Android ARM64
@@ -93,3 +93,8 @@
 ### 2026-12-27 — T4.2 (escrita, falta probar en Windows)
 - `scripts/setup_bins.ps1` y `restaurar_nuclear.bat` revisados pero NO ejecutados: aquí no hay Windows ni PowerShell. La orden que usa el `.bat` sí está probada con la CLI.
 - Documentar en README: una ruta con `&` y sin espacios no llega bien al `.bat`; si la política de ejecución bloquea el `.ps1`, usar `powershell -ExecutionPolicy Bypass -File scripts\setup_bins.ps1`.
+
+### 2026-12-27 — T4.1
+- `src/gui.rs`: cola de videos, opciones, progreso y cancelar; la restauración corre en un hilo aparte. Sin argumentos se abre la ventana; con argumentos, la CLI.
+- Gates, clippy (Linux y Windows con GUI) y 97 tests pasan, incluido el dibujo sin ventana. PENDIENTE: abrirla en Windows (aspecto, arrastrar archivos, consola al hacer doble clic).
+- Propuesta sin decidir por el usuario: reanudar trabajos interrumpidos. Sin botón "Abrir archivo" (necesitaría la dependencia `rfd`).

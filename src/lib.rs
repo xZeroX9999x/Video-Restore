@@ -9,6 +9,8 @@ pub mod chunker;
 pub mod cli;
 pub mod encoder;
 pub mod filters;
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod pipeline;
 pub mod tools;
 
