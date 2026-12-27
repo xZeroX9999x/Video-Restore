@@ -2,8 +2,9 @@
 //!
 //! Cada pista de audio se restaura entera y el vídeo por segmentos, que al final
 //! se unen sin recodificar, junto con los subtítulos de la entrada y los `.srt`
-//! sueltos que la acompañen. No imprime nada: informa mediante [`Event`], de modo
-//! que sirve tanto a la línea de órdenes como a una interfaz gráfica.
+//! y `.ass` sueltos que la acompañen. No imprime nada: informa mediante
+//! [`Event`], de modo que sirve tanto a la línea de órdenes como a una interfaz
+//! gráfica.
 //!
 //! Los segmentos terminados se guardan (ver [`crate::resume`]), de modo que
 //! repetir una restauración interrumpida continúa donde se quedó.
@@ -522,7 +523,7 @@ fn restore(
     Ok(output)
 }
 
-/// Copia en `dir` los `.srt` sueltos utilizables y los añade a `subtitles`.
+/// Copia en `dir` los subtítulos sueltos utilizables y los añade a `subtitles`.
 fn add_sidecars(
     sidecars: &[Sidecar],
     dir: &Path,
@@ -537,8 +538,12 @@ fn add_sidecars(
                     reporter.warn(format!("{name} no está en UTF-8; se lee como Windows-1252"));
                 }
                 subtitles.push(Subtitle {
-                    source: Source::File { index, name },
-                    codec: "subrip".to_string(),
+                    source: Source::File {
+                        index,
+                        format: sidecar.format,
+                        name,
+                    },
+                    codec: sidecar.format.codec().to_string(),
                     tags: sidecar.tags.clone(),
                 });
             }
@@ -861,12 +866,12 @@ impl Work<'_> {
         }
         let mut files = 0;
         for (subtitle, _) in tracks.subtitles {
-            if let Source::File { index, .. } = &subtitle.source {
+            if let Source::File { index, format, .. } = &subtitle.source {
                 // `-seek_timestamp 1` conserva sus tiempos: sin él, `ffmpeg`
                 // puede restarles el instante del primer texto.
                 command
-                    .args(["-seek_timestamp", "1", "-f", "srt", "-i"])
-                    .arg(self.dir.join(resume::subtitle_name(*index)));
+                    .args(["-seek_timestamp", "1", "-f", format.extension(), "-i"])
+                    .arg(self.dir.join(resume::subtitle_name(*index, *format)));
                 files += 1;
             }
         }
@@ -1812,10 +1817,22 @@ mod tests {
 
         /// El subtítulo `s:position` de `file`, convertido a SRT.
         fn subtitle_text(toolbox: &Toolbox, file: &Path, position: usize) -> String {
+            extract_subtitle(toolbox, file, position, &["-f", "srt"])
+        }
+
+        /// El subtítulo `s:position` de `file`, escrito con `output_args`.
+        fn extract_subtitle(
+            toolbox: &Toolbox,
+            file: &Path,
+            position: usize,
+            output_args: &[&str],
+        ) -> String {
             let output = tools::command(&toolbox.ffmpeg)
                 .args(["-v", "error", "-nostdin", "-i"])
                 .arg(file)
-                .args(["-map", &format!("0:s:{position}"), "-f", "srt", "-"])
+                .args(["-map", &format!("0:s:{position}")])
+                .args(output_args)
+                .arg("-")
                 .output()
                 .expect("ejecutar ffmpeg");
             assert!(output.status.success());
@@ -2002,6 +2019,85 @@ mod tests {
                     );
                 }
                 // Los originales no cambian y solo se añade la salida.
+                let mut after = contents(tmp.path());
+                after.retain(|(name, _)| Some(name.as_os_str()) != output.file_name());
+                assert_eq!(after, before);
+                assert_eq!(entries(tmp.path()).len(), before.len() + 1);
+            }
+        }
+
+        /// Genera `entrada.mkv` sin subtítulos, con un `.ass` en Windows-1252 y
+        /// un `.srt` sueltos.
+        fn with_ass(toolbox: &Toolbox, dir: &Path) -> PathBuf {
+            let args = "-f lavfi -t 7 -i testsrc2=s=64x48:r=25 \
+                        -f lavfi -t 7 -i sine=f=440:r=44100 \
+                        -c:v ffv1 -c:a pcm_s16le entrada.mkv";
+            let args: Vec<&str> = args.split_whitespace().collect();
+            ffmpeg(toolbox, dir, &args);
+            let ass: &[u8] = b"[Script Info]\r\nScriptType: v4.00+\r\n\
+                PlayResX: 384\r\nPlayResY: 288\r\n\r\n\
+                [V4+ Styles]\r\n\
+                Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+                OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, \
+                ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, \
+                MarginL, MarginR, MarginV, Encoding\r\n\
+                Style: Cartel,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,\
+                0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\r\n\r\n\
+                [Events]\r\n\
+                Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, \
+                Effect, Text\r\n\
+                Dialogue: 0,0:00:01.00,0:00:02.00,Cartel,,0,0,0,,\
+                {\\i1}\xBFSe\xF1al de ni\xF1o?\r\n\
+                Dialogue: 0,0:00:05.50,0:00:06.50,Cartel,,0,0,0,,\xDAltima canci\xF3n\r\n";
+            fs::write(dir.join("entrada.es.ass"), ass).expect("escribir");
+            fs::write(
+                dir.join("entrada.srt"),
+                "1\n00:00:01,000 --> 00:00:02,000\nhola\n",
+            )
+            .expect("escribir");
+            dir.join("entrada.mkv")
+        }
+
+        #[test]
+        #[ignore = "requiere ffmpeg en el PATH"]
+        fn incluye_los_ass_sueltos() {
+            let toolbox = toolbox();
+            for (container, expected) in [
+                (Container::Mp4, ["mov_text", "mov_text"]),
+                (Container::Mkv, ["ass", "subrip"]),
+            ] {
+                let tmp = tempfile::tempdir().expect("directorio temporal");
+                let input = with_ass(&toolbox, tmp.path());
+                let before = contents(tmp.path());
+                let options = Options {
+                    container,
+                    ..options(&input)
+                };
+
+                let (output, warnings) = restore_ok(&toolbox, &options);
+
+                let subtitles = streams(&toolbox, &output, "s");
+                assert_eq!(codecs(&subtitles), expected);
+                assert_eq!(languages(&subtitles), [Some("spa"), None]);
+                let text = subtitle_text(&toolbox, &output, 0);
+                assert!(text.contains("¿Señal de niño?"), "{text}");
+                assert!(text.contains("Última canción"), "{text}");
+                let start = first_subtitle(&toolbox, &output, 0);
+                assert!((start - 1.0).abs() < 0.1, "{start}");
+                let styles = warnings.iter().find(|warning| warning.contains("estilos"));
+                if container == Container::Mkv {
+                    let ass =
+                        extract_subtitle(&toolbox, &output, 0, &["-c:s", "copy", "-f", "ass"]);
+                    for expected in ["Style: Cartel", "{\\i1}", "¿Señal de niño?"] {
+                        assert!(ass.contains(expected), "{expected}: {ass}");
+                    }
+                    assert_eq!(styles, None);
+                } else {
+                    assert!(
+                        styles.is_some_and(|warning| warning.contains("entrada.es.ass")),
+                        "{warnings:?}"
+                    );
+                }
                 let mut after = contents(tmp.path());
                 after.retain(|(name, _)| Some(name.as_os_str()) != output.file_name());
                 assert_eq!(after, before);

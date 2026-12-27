@@ -1,8 +1,8 @@
-//! Subtítulos `.srt` sueltos junto al vídeo.
+//! Subtítulos `.srt` y `.ass` sueltos junto al vídeo.
 //!
-//! Se reconocen `<vídeo>.srt` y `<vídeo>.<sufijos>.srt`, donde los sufijos
-//! indican el idioma (`es`, `spa`, `español`, `pt-BR`) o una marca (`forced`,
-//! `sdh`, `default`). Los originales no se tocan: en la carpeta de trabajo se
+//! Se reconocen `<vídeo>.srt` y `<vídeo>.<sufijos>.srt` (igual con `.ass`),
+//! donde los sufijos indican el idioma (`es`, `spa`, `español`, `pt-BR`) o una
+//! marca (`forced`, `sdh`, `default`). Los originales no se tocan: en la carpeta de trabajo se
 //! deja una copia en UTF-8.
 
 use std::fs;
@@ -13,7 +13,7 @@ use anyhow::Context;
 use crate::resume;
 use crate::tracks::Tags;
 
-/// Tamaño máximo de un `.srt`: uno mayor no es un archivo de subtítulos.
+/// Tamaño máximo: un archivo mayor no es de subtítulos.
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Código ISO 639-2 (variante B, la de Matroska) de cada idioma, seguido de sus
@@ -77,11 +77,47 @@ const LANGUAGES: [(&str, &[&str]); 39] = [
     ("per", &["fa", "fas", "persa", "persian"]),
 ];
 
+/// Formato de un archivo de subtítulos suelto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// SubRip.
+    Srt,
+    /// Advanced SubStation Alpha.
+    Ass,
+}
+
+impl Format {
+    /// Formato de los archivos con `extension`, sin distinguir mayúsculas.
+    pub fn from_extension(extension: &str) -> Option<Self> {
+        [Format::Srt, Format::Ass]
+            .into_iter()
+            .find(|format| extension.eq_ignore_ascii_case(format.extension()))
+    }
+
+    /// Extensión, que es también su nombre de formato en `ffmpeg`.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Srt => "srt",
+            Format::Ass => "ass",
+        }
+    }
+
+    /// Nombre del códec según `ffprobe`.
+    pub fn codec(self) -> &'static str {
+        match self {
+            Format::Srt => "subrip",
+            Format::Ass => "ass",
+        }
+    }
+}
+
 /// Archivo de subtítulos suelto.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sidecar {
     /// Ruta del original.
     pub path: PathBuf,
+    /// Formato, según su extensión.
+    pub format: Format,
     /// Metadatos deducidos de su nombre.
     pub tags: Tags,
 }
@@ -165,7 +201,12 @@ fn split_extension(name: &str) -> (&str, &str) {
         .unwrap_or((name, ""))
 }
 
-/// Busca los `.srt` de `input` en su carpeta, por orden de nombre.
+/// Formato de `name`, si es un archivo de subtítulos suelto.
+fn format_of(name: &str) -> Option<Format> {
+    Format::from_extension(split_extension(name).1)
+}
+
+/// Busca los `.srt` y `.ass` de `input` en su carpeta, por orden de nombre.
 ///
 /// Devuelve también los avisos: nada de lo que falle aquí impide restaurar.
 pub fn find(input: &Path) -> (Vec<Sidecar>, Vec<String>) {
@@ -197,7 +238,7 @@ pub fn find(input: &Path) -> (Vec<Sidecar>, Vec<String>) {
             .collect(),
         Err(error) => {
             warnings.push(format!(
-                "no se pudieron buscar subtítulos .srt en {}: {error}",
+                "no se pudieron buscar subtítulos sueltos en {}: {error}",
                 dir.display()
             ));
             return (found, warnings);
@@ -205,8 +246,10 @@ pub fn find(input: &Path) -> (Vec<Sidecar>, Vec<String>) {
     };
     files.sort();
 
-    let is_srt = |name: &str| split_extension(name).1.eq_ignore_ascii_case("srt");
-    for (name, path) in files.iter().filter(|(name, _)| is_srt(name)) {
+    for (name, path) in &files {
+        let Some(format) = format_of(name) else {
+            continue;
+        };
         let base = split_extension(name).0;
         let tags = if base.eq_ignore_ascii_case(&stem) {
             Some(Tags::default())
@@ -227,17 +270,20 @@ pub fn find(input: &Path) -> (Vec<Sidecar>, Vec<String>) {
         if let Some(tags) = tags {
             found.push(Sidecar {
                 path: path.clone(),
+                format,
                 tags,
             });
             continue;
         }
-        // Si hay otro archivo con ese mismo nombre, el .srt es suyo.
+        // Si hay otro archivo con ese mismo nombre, el subtítulo es suyo.
         let belongs_elsewhere = files.iter().any(|(other, _)| {
-            !is_srt(other) && split_extension(other).0.eq_ignore_ascii_case(base)
+            format_of(other).is_none() && split_extension(other).0.eq_ignore_ascii_case(base)
         });
         if !belongs_elsewhere {
+            let extension = format.extension();
             warnings.push(format!(
-                "se ignora {name}: no se reconoce su sufijo; usa, por ejemplo, {stem}.es.srt"
+                "se ignora {name}: no se reconoce su sufijo; usa, por ejemplo, \
+                 {stem}.es.{extension}"
             ));
         }
     }
@@ -285,6 +331,14 @@ pub fn decode(bytes: &[u8]) -> (String, bool) {
     }
 }
 
+/// Indica si `line` es un texto de un ASS.
+fn is_dialogue(line: &str) -> bool {
+    const PREFIX: &str = "Dialogue:";
+    line.trim_start()
+        .get(..PREFIX.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
+}
+
 /// Deja en `dir` la copia en UTF-8 del subtítulo número `index`; indica si hubo
 /// que suponer que estaba en Windows-1252.
 ///
@@ -299,10 +353,14 @@ pub fn prepare(sidecar: &Sidecar, dir: &Path, index: usize) -> anyhow::Result<bo
         anyhow::bail!("{name} supera los 20 MB");
     }
     let (text, assumed) = decode(&fs::read(&sidecar.path).with_context(context)?);
-    if !text.contains("-->") {
-        anyhow::bail!("{name} no contiene ningún subtítulo (falta «-->»)");
+    let (complete, mark) = match sidecar.format {
+        Format::Srt => (text.contains("-->"), "-->"),
+        Format::Ass => (text.lines().any(is_dialogue), "Dialogue:"),
+    };
+    if !complete {
+        anyhow::bail!("{name} no contiene ningún subtítulo (falta «{mark}»)");
     }
-    fs::write(dir.join(resume::subtitle_name(index)), text)
+    fs::write(dir.join(resume::subtitle_name(index, sidecar.format)), text)
         .with_context(|| format!("no se pudo copiar {name}"))?;
     Ok(assumed)
 }
@@ -395,6 +453,57 @@ mod tests {
     }
 
     #[test]
+    fn busca_tambien_los_ass() {
+        let tmp = folder(&[
+            "peli.avi",
+            "peli.ass",
+            "peli.srt",
+            "peli.es.ASS",
+            "peli.parte2.avi",
+            "peli.parte2.ass",
+            "peli.ssa",
+        ]);
+
+        let (found, warnings) = find(&tmp.path().join("peli.avi"));
+
+        assert_eq!(names(&found), ["peli.ass", "peli.es.ASS", "peli.srt"]);
+        let formats: Vec<Format> = found.iter().map(|sidecar| sidecar.format).collect();
+        assert_eq!(formats, [Format::Ass, Format::Ass, Format::Srt]);
+        assert_eq!(found[1].tags, tags(Some("spa"), None, &[]));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn un_subtitulo_no_justifica_a_otro() {
+        let tmp = folder(&["peli.avi", "peli.parte2.ass", "peli.parte2.srt"]);
+
+        let (found, warnings) = find(&tmp.path().join("peli.avi"));
+
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("peli.es.ass"), "{warnings:?}");
+        assert!(warnings[1].contains("peli.es.srt"), "{warnings:?}");
+    }
+
+    #[test]
+    fn un_ass_necesita_algun_dialogue() {
+        let tmp = tempfile::tempdir().expect("directorio temporal");
+        let sidecar = Sidecar {
+            path: tmp.path().join("peli.ass"),
+            format: Format::Ass,
+            tags: Tags::default(),
+        };
+
+        fs::write(&sidecar.path, "[Events]\n  DIALOGUE: 0,x\n").expect("escribir");
+        prepare(&sidecar, tmp.path(), 0).expect("preparar");
+        assert!(tmp.path().join("subtitulo_00.ass").is_file());
+
+        fs::write(&sidecar.path, "[Events]\n00:00:01,000 --> 00:00:02,000\n").expect("escribir");
+        let error = prepare(&sidecar, tmp.path(), 0).expect_err("sin textos");
+        assert!(error.to_string().contains("Dialogue:"), "{error}");
+    }
+
+    #[test]
     fn una_carpeta_ilegible_es_un_aviso() {
         let tmp = tempfile::tempdir().expect("directorio temporal");
 
@@ -430,6 +539,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("directorio temporal");
         let sidecar = Sidecar {
             path: tmp.path().join("peli.srt"),
+            format: Format::Srt,
             tags: Tags::default(),
         };
         let copy = tmp.path().join("subtitulo_03.srt");
