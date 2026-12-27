@@ -24,7 +24,10 @@ const MONITOR_POLL: Duration = Duration::from_millis(100);
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Bytes finales de `stderr` que se incluyen en los errores.
-const STDERR_TAIL: u64 = 2048;
+const STDERR_TAIL: u64 = 8192;
+
+/// Bytes finales del archivo de `-progress` que se leen en cada consulta.
+const PROGRESS_TAIL: u64 = 4096;
 
 /// Binario externo que puede usar el programa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,7 +188,8 @@ impl Drop for ChildGuard {
 /// Ejecuta `command` vigilando que avance y que no se cancele.
 ///
 /// `progress` devuelve una medida del trabajo hecho; se consulta cada segundo y
-/// una última vez si el proceso termina bien. La salida estándar se descarta.
+/// una última vez si el proceso termina bien. La salida estándar se descarta y
+/// se devuelven las últimas líneas de `stderr`.
 ///
 /// # Errores
 ///
@@ -197,7 +201,7 @@ pub(crate) fn run_monitored(
     cancel: &AtomicBool,
     stall: Duration,
     progress: &mut dyn FnMut() -> u64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     if cancel.load(Ordering::Relaxed) {
         return Err(Cancelled.into());
     }
@@ -266,21 +270,77 @@ pub(crate) fn run_monitored(
     }
 
     progress();
-    Ok(())
+    Ok(stderr_tail(&mut stderr))
+}
+
+/// Ejecuta con [`run_monitored`] un `ffmpeg` que escribe su avance en
+/// `progress_file` (opción `-progress`, que debe incluir ya `command`).
+///
+/// El avance es el último valor de `key`, que se pasa a `report`. Devuelve el
+/// valor final y las últimas líneas de `stderr`.
+///
+/// # Errores
+///
+/// Los mismos que [`run_monitored`].
+pub(crate) fn run_with_progress(
+    command: Command,
+    progress_file: &Path,
+    key: &str,
+    cancel: &AtomicBool,
+    stall: Duration,
+    report: &mut dyn FnMut(u64),
+) -> anyhow::Result<(u64, String)> {
+    // Un archivo de una ejecución anterior daría un avance falso al empezar.
+    // Que no exista es lo normal.
+    let _ = fs::remove_file(progress_file);
+
+    let stderr = run_monitored(command, cancel, stall, &mut || {
+        let value = progress_value(progress_file, key);
+        report(value);
+        value
+    })?;
+
+    Ok((progress_value(progress_file, key), stderr))
+}
+
+/// Último valor de `key` en un archivo de `-progress`; cero si aún no lo hay.
+fn progress_value(path: &Path, key: &str) -> u64 {
+    File::open(path).map_or(0, |mut file| {
+        let bytes = read_tail(&mut file, PROGRESS_TAIL);
+        parse_progress(&String::from_utf8_lossy(&bytes), key).unwrap_or(0)
+    })
+}
+
+/// Último valor numérico de `key` entre las líneas completas de `text`.
+fn parse_progress(text: &str, key: &str) -> Option<u64> {
+    // La última línea puede estar a medio escribir.
+    text[..text.rfind('\n')?].lines().rev().find_map(|line| {
+        line.trim()
+            .strip_prefix(key)?
+            .strip_prefix('=')?
+            .parse()
+            .ok()
+    })
+}
+
+/// Últimos `length` bytes de `file`, o lo que se pueda leer.
+fn read_tail(file: &mut File, length: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Ok(size) = file.seek(SeekFrom::End(0))
+        && file
+            .seek(SeekFrom::Start(size.saturating_sub(length)))
+            .is_ok()
+    {
+        let _ = file.read_to_end(&mut bytes);
+    }
+    bytes
 }
 
 /// Últimas líneas escritas en `file`.
 ///
 /// Si no se puede leer devuelve lo que haya: solo completa un mensaje de error.
 fn stderr_tail(file: &mut File) -> String {
-    let mut bytes = Vec::new();
-    if let Ok(length) = file.seek(SeekFrom::End(0))
-        && file
-            .seek(SeekFrom::Start(length.saturating_sub(STDERR_TAIL)))
-            .is_ok()
-    {
-        let _ = file.read_to_end(&mut bytes);
-    }
+    let bytes = read_tail(file, STDERR_TAIL);
 
     // Los contadores de progreso se reescriben con '\r'.
     String::from_utf8_lossy(&bytes)
@@ -332,7 +392,8 @@ pub(crate) fn probe_entries(
     Ok(parse_sections(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// Extrae las claves de las secciones `[STREAM]` y `[FORMAT]` de `ffprobe`.
+/// Extrae las claves de las secciones `[STREAM]`, `[FORMAT]` y `[SIDE_DATA]`
+/// (con prefijo `side_data`) de `ffprobe`.
 ///
 /// Si una clave se repite (los TS listan el flujo dos veces) se conserva la
 /// primera.
@@ -357,6 +418,7 @@ fn parse_sections(output: &str) -> HashMap<String, String> {
         let prefix = match open.last() {
             Some(&"STREAM") => "stream",
             Some(&"FORMAT") => "format",
+            Some(&"SIDE_DATA") => "side_data",
             _ => continue,
         };
         if let Some((key, value)) = line.split_once('=')
@@ -422,7 +484,7 @@ mod tests {
         fn run(script: &str, cancel: &AtomicBool, stall: Duration) -> anyhow::Result<()> {
             let mut shell = command(Path::new("sh"));
             shell.args(["-c", script]);
-            run_monitored(shell, cancel, stall, &mut || 0)
+            run_monitored(shell, cancel, stall, &mut || 0).map(drop)
         }
 
         #[test]
@@ -486,7 +548,7 @@ mod tests {
                 .to_string();
 
             assert!(error.contains("código de salida 1"), "{error}");
-            assert!(error.len() < 4096, "{}", error.len());
+            assert!(error.len() < 10_000, "{}", error.len());
         }
     }
 
@@ -516,8 +578,18 @@ mod tests {
             HashMap::from([
                 ("stream.width".to_string(), "720".to_string()),
                 ("stream.height".to_string(), "480".to_string()),
+                ("side_data.rotation".to_string(), "90".to_string()),
             ])
         );
+    }
+
+    #[test]
+    fn lee_el_ultimo_frame_completo() {
+        let text = "frame=10\nfps=2\nframe=25\nprogress=continue\nframe=3";
+
+        assert_eq!(parse_progress(text, "frame"), Some(25));
+        assert_eq!(parse_progress("out_time_us=N/A\n", "out_time_us"), None);
+        assert_eq!(parse_progress("frame=7", "frame"), None);
     }
 
     #[test]

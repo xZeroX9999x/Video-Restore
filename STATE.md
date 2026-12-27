@@ -1,7 +1,7 @@
 # STATE.md — Seguimiento persistente de `vidrestore-rs`
 
-**Estado Global:** `FASE 3 - EN CURSO`
-**Tarea Activa:** `T3.2` (en paralelo: scripts de `T4.2`)
+**Estado Global:** `FASE 4 - EN CURSO`
+**Tarea Activa:** `T4.1`
 
 ## Decisiones de Arquitectura
 
@@ -39,7 +39,7 @@
 
 ### Fase 3 — Motor IA Vulkan y Orquestador de Pipeline
 - [x] `T3.1`: Implementar `src/ai.rs` (extracción de frames, ejecución de Real-ESRGAN y RIFE con borrado inmediato de temporales por segmento y fallback Lanczos).
-- [ ] `T3.2`: Implementar `src/pipeline.rs` y `src/cli.rs` uniendo las 5 etapas, ensamblaje final `concat` + audio y reporte de progreso estructurado (porcentaje por chunk y ETA).
+- [x] `T3.2`: Implementar `src/pipeline.rs` y `src/cli.rs` uniendo las 5 etapas, ensamblaje final `concat` + audio y reporte de progreso estructurado (porcentaje por chunk y ETA).
 
 ### Fase 4 — Experiencia Windows (GUI + Portabilidad)
 - [ ] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
@@ -84,3 +84,12 @@
 - `src/ai.rs`: `detect_super_resolution`/`detect_interpolator` prueban el motor de verdad (modelos, GPU, imágenes negras); `process_chunk` extrae, escala e interpola borrando cada etapa. `None` o `is_end()` indican que el video acabó antes de lo previsto (audio más largo).
 - `tools::run_monitored`: cancelación y cierre de procesos sin avance. Gates y 68 tests pasan, con binarios de IA SIMULADOS.
 - PENDIENTE en Windows: validar Real-ESRGAN y RIFE reales y medir velocidad; `realesrgan-x4plus` (aggressive/nuclear) puede tardar muchas horas o días por película.
+
+### 2026-12-27 — T3.2
+- `src/pipeline.rs` (`run`, `Options`, `Event`, cancelación con `AtomicBool`) y `src/cli.rs`. Segmentos en MP4 unidos sin recodificar; nunca sobrescribe; temporales junto a la salida.
+- Gates y 91 tests pasan. Prueba real desde la CLI: MPG degradado de 16 s, 400 fotogramas exactos, audio y video sincronizados, Ctrl+C limpio (código 130).
+- Límites: solo video y primera pista de audio (sin subtítulos); no se puede reanudar un trabajo interrumpido; opciones de calidad NVENC/AMF/QSV sin validar.
+
+### 2026-12-27 — T4.2 (escrita, falta probar en Windows)
+- `scripts/setup_bins.ps1` y `restaurar_nuclear.bat` revisados pero NO ejecutados: aquí no hay Windows ni PowerShell. La orden que usa el `.bat` sí está probada con la CLI.
+- Documentar en README: una ruta con `&` y sin espacios no llega bien al `.bat`; si la política de ejecución bloquea el `.ps1`, usar `powershell -ExecutionPolicy Bypass -File scripts\setup_bins.ps1`.

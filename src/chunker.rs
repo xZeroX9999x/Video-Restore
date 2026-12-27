@@ -43,7 +43,7 @@ const MAX_DURATION_SECONDS: f64 = 24.0 * 3600.0;
 /// Datos del vídeo de entrada.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoInfo {
-    /// Ancho en píxeles.
+    /// Ancho en píxeles, ya aplicada la rotación que hace `ffmpeg`.
     pub width: u32,
     /// Alto en píxeles.
     pub height: u32,
@@ -69,7 +69,7 @@ impl VideoInfo {
             input,
             "V:0",
             "stream=width,height,avg_frame_rate,r_frame_rate,duration,sample_aspect_ratio\
-             :format=duration",
+             :stream_side_data=rotation:format=duration",
         )?;
         Self::from_entries(&entries)
             .with_context(|| format!("no se puede restaurar {}", input.display()))
@@ -107,6 +107,18 @@ impl VideoInfo {
         let sample_aspect_ratio = entries
             .get("stream.sample_aspect_ratio")
             .and_then(|value| parse_aspect(value));
+
+        // `ffmpeg` gira solo estos vídeos y entrega los lados intercambiados.
+        let quarter_turn = entries
+            .get("side_data.rotation")
+            .and_then(|value| value.parse::<f64>().ok())
+            .is_some_and(|degrees| (degrees.abs() % 180.0 - 90.0).abs() < 1.0);
+        let (width, height, sample_aspect_ratio) = if quarter_turn {
+            let inverted = sample_aspect_ratio.map(|(num, den)| (den, num));
+            (height, width, inverted)
+        } else {
+            (width, height, sample_aspect_ratio)
+        };
 
         Ok(Self {
             width,
@@ -337,6 +349,24 @@ mod tests {
             assert_eq!(sar(value), None, "{value}");
         }
         assert_eq!(info(&[]).sample_aspect_ratio, None);
+    }
+
+    #[test]
+    fn la_rotacion_intercambia_los_lados_y_el_aspecto() {
+        let rotated = |degrees| {
+            let info = info(&[
+                ("side_data.rotation", degrees),
+                ("stream.sample_aspect_ratio", "8:9"),
+            ]);
+            (info.width, info.height, info.sample_aspect_ratio)
+        };
+
+        for degrees in ["90", "-90", "270", "-90.000000"] {
+            assert_eq!(rotated(degrees), (480, 720, Some((9, 8))), "{degrees}");
+        }
+        for degrees in ["0", "180", "-180", "45", "abc"] {
+            assert_eq!(rotated(degrees), (720, 480, Some((8, 9))), "{degrees}");
+        }
     }
 
     /// Segmentos de 7 s a 25 fps para la duración dada.

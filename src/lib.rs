@@ -6,8 +6,10 @@
 pub mod ai;
 pub mod audio;
 pub mod chunker;
+pub mod cli;
 pub mod encoder;
 pub mod filters;
+pub mod pipeline;
 pub mod tools;
 
 /// Indica si el binario se compiló con la interfaz gráfica.

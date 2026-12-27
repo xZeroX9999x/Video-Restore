@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use anyhow::Context;
 
@@ -18,6 +20,9 @@ use crate::tools;
 
 /// Objetivo de sonoridad de `loudnorm`, común a las dos pasadas.
 const LOUDNORM: &str = "loudnorm=I=-16:TP=-1.5:LRA=11";
+
+/// Tiempo sin avance tras el que se da por colgada la medición.
+const MEASURE_STALL: Duration = Duration::from_secs(120);
 
 /// Datos de la primera pista de audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,29 +182,39 @@ pub fn measure_chain(preset: Preset, channels: u32) -> String {
 ///
 /// # Errores
 ///
-/// Falla si `ffmpeg` no se puede ejecutar, termina con error o no informa de la
-/// sonoridad.
+/// Falla si `ffmpeg` no se puede ejecutar, termina con error, se cuelga o no
+/// informa de la sonoridad, o con [`tools::Cancelled`] si `cancel` pasa a
+/// `true`.
 pub fn measure(
     ffmpeg: &Path,
     input: &Path,
     preset: Preset,
     channels: u32,
+    cancel: &AtomicBool,
 ) -> anyhow::Result<Option<Loudness>> {
     let context = || format!("no se pudo medir el audio de {}", input.display());
+    let tmp = tempfile::tempdir().context("no se pudo crear un directorio temporal")?;
+    let progress = tmp.path().join("progreso.txt");
 
     // Se deja el nivel de log por defecto: con `-v error` no se imprime el JSON.
-    let output = tools::command(ffmpeg)
-        .args(["-hide_banner", "-nostdin", "-i"])
+    let mut command = tools::command(ffmpeg);
+    command
+        .args(["-hide_banner", "-nostdin", "-nostats", "-progress"])
+        .arg(&progress)
+        .arg("-i")
         .arg(input)
-        .args(["-map", "0:a:0", "-af", &measure_chain(preset, channels)])
-        .args(["-f", "null", "-"])
-        .output()
-        .with_context(context)?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    if !output.status.success() {
-        anyhow::bail!("{} ({}): {}", context(), output.status, stderr.trim());
-    }
+        .args(["-map", "0:a:0", "-vn", "-sn", "-dn"])
+        .args(["-af", &measure_chain(preset, channels)])
+        .args(["-f", "null", "-"]);
+    let (_, stderr) = tools::run_with_progress(
+        command,
+        &progress,
+        "out_time_us",
+        cancel,
+        MEASURE_STALL,
+        &mut |_| {},
+    )
+    .with_context(context)?;
 
     Loudness::parse(&stderr).with_context(context)
 }
@@ -474,7 +489,8 @@ mod tests {
             run(&toolbox.ffmpeg, &generate);
 
             for preset in Preset::ALL {
-                let measured = measure(&toolbox.ffmpeg, &input, preset, channels)
+                let cancel = AtomicBool::new(false);
+                let measured = measure(&toolbox.ffmpeg, &input, preset, channels, &cancel)
                     .expect("medir")
                     .expect("no es silencio");
                 let output = tmp.path().join(format!("{preset}-{channels}.m4a"));
@@ -537,7 +553,8 @@ mod tests {
         run(&toolbox.ffmpeg, &generate);
 
         for preset in Preset::ALL {
-            let measured = measure(&toolbox.ffmpeg, &input, preset, 1).expect("medir");
+            let cancel = AtomicBool::new(false);
+            let measured = measure(&toolbox.ffmpeg, &input, preset, 1, &cancel).expect("medir");
             assert_eq!(measured, None, "{preset}");
 
             let output = tmp.path().join(format!("{preset}.m4a"));

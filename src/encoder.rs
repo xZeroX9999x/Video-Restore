@@ -15,7 +15,10 @@ use anyhow::Context;
 use crate::tools;
 
 /// Tiempo máximo de la codificación de prueba.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Lado mínimo de la prueba: el hardware rechaza tamaños muy pequeños.
+const PROBE_MIN_SIDE: u32 = 256;
 
 /// Intervalo entre consultas al proceso de prueba.
 const PROBE_POLL: Duration = Duration::from_millis(50);
@@ -110,22 +113,42 @@ impl Encoder {
         }
     }
 
-    /// Formato de píxel usado en la codificación de prueba.
-    fn probe_pix_fmt(self) -> &'static str {
+    /// Formato de píxel con el que se codifica.
+    pub fn pix_fmt(self) -> &'static str {
         match self {
             Encoder::H264Qsv | Encoder::HevcQsv => "nv12",
             _ => "yuv420p",
+        }
+    }
+
+    /// Opciones de calidad visualmente alta (el grano la necesita).
+    pub fn quality_args(self) -> Vec<&'static str> {
+        match self {
+            Encoder::Libx264 => vec!["-preset", "medium", "-crf", "18"],
+            Encoder::Libx265 => vec!["-preset", "medium", "-crf", "20"],
+            Encoder::H264Nvenc | Encoder::HevcNvenc => {
+                vec!["-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
+            }
+            Encoder::H264Amf | Encoder::HevcAmf => vec![
+                "-quality", "quality", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20",
+            ],
+            Encoder::H264Qsv | Encoder::HevcQsv => {
+                vec!["-preset", "slow", "-global_quality", "19"]
+            }
         }
     }
 }
 
 /// Devuelve el mejor encoder de `codec` que funciona con el `ffmpeg` dado.
 ///
+/// `size` es el tamaño de salida: algunos encoders tienen un máximo (p. ej.
+/// `h264_nvenc` no admite más de 4096 px).
+///
 /// # Errores
 ///
 /// Falla si `ffmpeg` no se puede ejecutar, si no puede listar sus encoders o si
 /// ningún candidato consigue codificar.
-pub fn detect(ffmpeg: &Path, codec: Codec) -> anyhow::Result<Encoder> {
+pub fn detect(ffmpeg: &Path, codec: Codec, size: (u32, u32)) -> anyhow::Result<Encoder> {
     let output = ffmpeg_command(ffmpeg)
         .arg("-encoders")
         .output()
@@ -143,7 +166,7 @@ pub fn detect(ffmpeg: &Path, codec: Codec) -> anyhow::Result<Encoder> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let listed = parse_video_encoders(&stdout);
 
-    select(codec, &listed, |encoder| probe(ffmpeg, encoder))
+    select(codec, &listed, |encoder| probe(ffmpeg, encoder, size))
 }
 
 /// Extrae los nombres de los encoders de vídeo de la salida de `-encoders`.
@@ -183,13 +206,17 @@ fn select(
 }
 
 /// Indica si `encoder` consigue codificar unos pocos fotogramas a tiempo.
-fn probe(ffmpeg: &Path, encoder: Encoder) -> bool {
-    // Los encoders por hardware rechazan tamaños muy pequeños.
+fn probe(ffmpeg: &Path, encoder: Encoder, size: (u32, u32)) -> bool {
+    let (width, height) = (size.0.max(PROBE_MIN_SIDE), size.1.max(PROBE_MIN_SIDE));
+    let source = format!("color=black:s={width}x{height}:r=25");
+    // Con las opciones de calidad, para descartar las que el driver no admita.
     let spawned = ffmpeg_command(ffmpeg)
         .args(["-nostdin", "-v", "error"])
-        .args(["-f", "lavfi", "-i", "color=black:s=256x256:r=25"])
-        .args(["-frames:v", "5", "-pix_fmt", encoder.probe_pix_fmt()])
-        .args(["-c:v", encoder.ffmpeg_name(), "-f", "null", "-"])
+        .args(["-f", "lavfi", "-i", &source])
+        .args(["-frames:v", "2", "-pix_fmt", encoder.pix_fmt()])
+        .args(["-c:v", encoder.ffmpeg_name()])
+        .args(encoder.quality_args())
+        .args(["-f", "null", "-"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
@@ -350,7 +377,7 @@ Encoders:
         let tmp = tempfile::tempdir().expect("directorio temporal");
         let ffmpeg = tmp.path().join("no-existe");
 
-        let error = detect(&ffmpeg, Codec::H264)
+        let error = detect(&ffmpeg, Codec::H264, (640, 480))
             .expect_err("debe fallar sin ffmpeg")
             .to_string();
 
@@ -363,7 +390,8 @@ Encoders:
         let toolbox = Toolbox::detect().expect("binarios disponibles");
 
         for codec in [Codec::H264, Codec::Hevc] {
-            let encoder = detect(&toolbox.ffmpeg, codec).expect("algún encoder funciona");
+            let encoder =
+                detect(&toolbox.ffmpeg, codec, (640, 480)).expect("algún encoder funciona");
 
             assert_eq!(encoder.codec(), codec);
         }

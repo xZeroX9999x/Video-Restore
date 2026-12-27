@@ -715,10 +715,11 @@ fn run_stage(
         report(done, expected.max(done));
         done
     })
+    .map(drop)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Crea archivos vacíos (modelos o binarios que no se ejecutan).
@@ -886,7 +887,7 @@ mod tests {
 
     /// Pruebas de extremo a extremo con binarios simulados.
     #[cfg(unix)]
-    mod simulados {
+    pub(crate) mod simulados {
         use std::io::Write;
         use std::process::Stdio;
 
@@ -910,7 +911,7 @@ done
 
         /// Variantes del Real-ESRGAN simulado.
         #[derive(Clone, Copy, PartialEq)]
-        enum Fake {
+        pub(crate) enum Fake {
             Good,
             SkipsSecond,
             Black,
@@ -936,14 +937,14 @@ done
             assert!(child.wait().expect("esperar a sh").success());
         }
 
-        struct Fixture {
+        pub(crate) struct Fixture {
             tmp: TempDir,
-            toolbox: Toolbox,
+            pub(crate) toolbox: Toolbox,
         }
 
         impl Fixture {
             /// Binarios simulados, sus modelos y un vídeo de 30 fotogramas.
-            fn new(fake: Fake) -> Self {
+            pub(crate) fn new(fake: Fake) -> Self {
                 let ffmpeg = Toolbox::detect().expect("ffmpeg disponible").ffmpeg;
                 let tmp = tempfile::tempdir().expect("directorio temporal");
                 let bin = tmp.path().join("bin");
