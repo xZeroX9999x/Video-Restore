@@ -50,6 +50,7 @@
 - [x] `T3.5` (añadida a petición del usuario, 2026-12-27): Incorporar los `.srt` sueltos junto al vídeo (`src/sidecar.rs`), con idioma y marcas según el nombre y conversión a UTF-8.
 - [x] `T3.6` (añadida a petición del usuario, 2026-12-27): Incorporar también los `.ass` sueltos, con sus estilos en MKV.
 - [x] `T3.7` (añadida a petición del usuario, 2026-12-27): Adjuntar en MKV las fuentes sueltas de la carpeta que usen los `.ass` sueltos (`src/fonts.rs`).
+- [x] `T3.8` (añadida a petición del usuario, 2026-12-27): Buscar las fuentes de los `.ass` también en subcarpetas, con límites.
 
 ### Fase 4 — Experiencia Windows (GUI + Portabilidad)
 - [x] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
@@ -140,6 +141,11 @@
 - Límites: las fuentes sueltas de la carpeta no se incorporan; `.ssa` y otros formatos se ignoran. Sin probar en Windows.
 
 ### 2026-12-27 — T3.7
-- `src/fonts.rs`: solo en MKV y para `.ass` sueltos; adjunta las fuentes de la carpeta cuyo nombre interno coincida con `Fontname` o `\\fn`. Si la unión falla, se repite sin fuentes y después sin subtítulos.
+- `src/fonts.rs`: solo en MKV y para `.ass` sueltos; adjunta las fuentes de la carpeta cuyo nombre interno coincida con `Fontname` o `\fn`. Si la unión falla, se repite sin fuentes y después sin subtítulos.
 - Gates, clippy (también Windows) y 142 tests pasan, con ffmpeg real. Comprobado con fuentes reales (dos TTF y un TTC): adjuntos idénticos byte a byte.
 - Límites: sin subcarpetas; máximo 50 MB por fuente; no se analizan los ASS incrustados. El aviso de fuentes que faltan puede nombrar alguna que el vídeo ya lleve dentro. Sin probar en Windows.
+
+### 2026-12-27 — T3.8
+- `fonts::find` recorre la carpeta del vídeo y hasta 3 niveles de subcarpetas, con un máximo de 20 000 entradas; no entra en carpetas ocultas ni en enlaces. De los archivos con el mismo nombre, gana el más cercano.
+- Gates, clippy (también Windows) y 146 tests pasan, con ffmpeg real. Comprobado con fuentes reales en dos niveles de subcarpetas.
+- Los `.srt` y `.ass` se siguen buscando solo en la carpeta del vídeo. Sin probar en Windows.
