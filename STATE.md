@@ -14,8 +14,9 @@
 - `encoder.rs`: detección de encoders GPU, con fallback CPU.
 - `pipeline.rs`: orquestación de etapas, ensamblaje final y progreso.
 - `tracks.rs`: etiquetas de las pistas y plan de subtítulos según el contenedor.
-- `sidecar.rs`: búsqueda de `.srt` y `.ass` sueltos y conversión a UTF-8.
+- `sidecar.rs`: búsqueda de subtítulos sueltos (`.srt`, `.ass`, `.ssa`, `.sub`) y conversión a UTF-8.
 - `fonts.rs`: fuentes que usa un `.ass` y búsqueda por nombre interno.
+- `folders.rs`: recorrido limitado de la carpeta del vídeo y sus subcarpetas.
 - `gui.rs`: interfaz `eframe`/`egui`, solo con la feature `gui`.
 
 ## Entorno de Desarrollo
@@ -51,6 +52,8 @@
 - [x] `T3.6` (añadida a petición del usuario, 2026-12-27): Incorporar también los `.ass` sueltos, con sus estilos en MKV.
 - [x] `T3.7` (añadida a petición del usuario, 2026-12-27): Adjuntar en MKV las fuentes sueltas de la carpeta que usen los `.ass` sueltos (`src/fonts.rs`).
 - [x] `T3.8` (añadida a petición del usuario, 2026-12-27): Buscar las fuentes de los `.ass` también en subcarpetas, con límites.
+- [x] `T3.9` (añadida a petición del usuario, 2026-12-27): Buscar los `.srt` y `.ass` sueltos también en subcarpetas, sin tomar los de otros vídeos; incluye nombres como `Subs/2_English.srt`.
+- [x] `T3.10` (añadida a petición del usuario, 2026-12-27): Incorporar también los `.ssa` y `.sub` sueltos (MicroDVD y VobSub).
 
 ### Fase 4 — Experiencia Windows (GUI + Portabilidad)
 - [x] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
@@ -149,3 +152,9 @@
 - `fonts::find` recorre la carpeta del vídeo y hasta 3 niveles de subcarpetas, con un máximo de 20 000 entradas; no entra en carpetas ocultas ni en enlaces. De los archivos con el mismo nombre, gana el más cercano.
 - Gates, clippy (también Windows) y 146 tests pasan, con ffmpeg real. Comprobado con fuentes reales en dos niveles de subcarpetas.
 - Los `.srt` y `.ass` se siguen buscando solo en la carpeta del vídeo. Sin probar en Windows.
+
+### 2026-12-27 — T3.9 y T3.10
+- Subtítulos sueltos en subcarpetas (`src/folders.rs`, mismos límites que las fuentes). Los que no llevan el nombre del vídeo (`Subs/2_English.srt`) solo entran si una carpeta se llama como él o si está en una de subtítulos y no hay otro vídeo.
+- `.ssa` se lee como ASS. `.sub`: MicroDVD (con `-subfps` del vídeo como reserva) o VobSub (con su `.idx`; una pista por idioma, solo MKV).
+- Corregido: el bloqueo de la carpeta de trabajo fallaba si otro hilo lanzaba un proceso en ese instante (29 de 500 intentos en la prueba); ahora se reintenta durante 1 s.
+- Gates, clippy (también Windows) y 166 tests pasan, con ffmpeg real. Sin probar: VobSub de un DVD real y Windows.

@@ -1,4 +1,4 @@
-//! Fuentes sueltas que usan los subtítulos `.ass`.
+//! Fuentes sueltas que usan los subtítulos `.ass` y `.ssa`.
 //!
 //! De cada archivo TTF, OTF o TTC solo se lee lo necesario para conocer sus
 //! nombres internos: la cabecera, el directorio de tablas y la tabla `name`.
@@ -14,6 +14,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+
+use crate::folders;
 
 /// Extensiones de las fuentes admitidas.
 pub(crate) const EXTENSIONS: [&str; 3] = ["ttf", "otf", "ttc"];
@@ -35,12 +37,6 @@ const MAX_NAME: usize = 1024;
 
 /// Máximo de nombres distintos que se recogen de un archivo.
 const MAX_NAMES: usize = 256;
-
-/// Niveles de subcarpetas en los que se buscan fuentes.
-const MAX_DEPTH: usize = 3;
-
-/// Máximo de entradas de directorio que se leen en una búsqueda.
-const MAX_ENTRIES: usize = 20_000;
 
 /// Fuente encontrada en la carpeta del vídeo o en una subcarpeta.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,56 +289,17 @@ pub struct Search {
 
 /// Archivos de fuentes de `dir` y sus subcarpetas, por niveles y por ruta, tras
 /// leer como mucho `limit` entradas; indica si quedaron entradas sin leer.
-///
-/// No entra en enlaces a carpetas ni en carpetas ocultas.
 fn font_files(dir: &Path, limit: usize) -> (Vec<Font>, bool) {
-    let mut files = Vec::new();
-    let mut level = vec![dir.to_path_buf()];
-    let mut read = 0;
-    let mut truncated = false;
-
-    for depth in 0..=MAX_DEPTH {
-        let mut found = Vec::new();
-        let mut next = Vec::new();
-        'folders: for folder in &level {
-            let Ok(entries) = fs::read_dir(folder) else {
-                continue;
-            };
-            for entry in entries {
-                if read == limit {
-                    truncated = true;
-                    break 'folders;
-                }
-                read += 1;
-                let Ok(entry) = entry else {
-                    continue;
-                };
-                // `file_type` no sigue los enlaces, así que no hay ciclos.
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                let path = entry.path();
-                if kind.is_dir() {
-                    let hidden = entry.file_name().as_encoded_bytes().starts_with(b".");
-                    if depth < MAX_DEPTH && !hidden {
-                        next.push(path);
-                    }
-                } else if let Some(extension) = extension_of(&path)
-                    && path.is_file()
-                {
-                    found.push(Font { path, extension });
-                }
-            }
-        }
-        found.sort_by(|a: &Font, b: &Font| a.path.cmp(&b.path));
-        files.extend(found);
-        if truncated {
-            break;
-        }
-        next.sort();
-        level = next;
-    }
-    (files, truncated)
+    let walk = folders::walk(dir, limit);
+    let files = walk
+        .files
+        .into_iter()
+        .filter_map(|path| {
+            let extension = extension_of(&path)?;
+            path.is_file().then_some(Font { path, extension })
+        })
+        .collect();
+    (files, walk.truncated)
 }
 
 /// Fuentes de la carpeta `dir` y sus subcarpetas que tienen alguno de los
@@ -353,7 +310,7 @@ fn font_files(dir: &Path, limit: usize) -> (Vec<Font>, bool) {
 /// ilegibles se ignoran. Se miran hasta 3 niveles de subcarpetas y 20 000
 /// entradas.
 pub fn find(dir: &Path, wanted: &[String]) -> Search {
-    find_limited(dir, wanted, MAX_ENTRIES)
+    find_limited(dir, wanted, folders::MAX_ENTRIES)
 }
 
 /// [`find`] leyendo como mucho `limit` entradas.
@@ -598,21 +555,6 @@ pub(crate) mod tests {
 
         assert_eq!(relative(dir, &search), [PathBuf::from("cartel.TTF")]);
         assert_eq!(search.missing, ["Otra"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn no_sigue_los_enlaces_a_carpetas() {
-        let tmp = tempfile::tempdir().expect("directorio temporal");
-        let dir = tmp.path();
-        place(dir, "cartel.ttf", "Cartel");
-        fs::create_dir(dir.join("sub")).expect("crear carpeta");
-        std::os::unix::fs::symlink(dir, dir.join("sub/arriba")).expect("enlazar");
-
-        let (files, truncated) = font_files(dir, 3);
-
-        assert_eq!(files.len(), 1, "{files:?}");
-        assert!(!truncated);
     }
 
     #[test]

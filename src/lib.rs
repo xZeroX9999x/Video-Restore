@@ -9,6 +9,7 @@ pub mod chunker;
 pub mod cli;
 pub mod encoder;
 pub mod filters;
+pub mod folders;
 pub mod fonts;
 #[cfg(feature = "gui")]
 pub mod gui;

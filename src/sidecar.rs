@@ -1,17 +1,51 @@
-//! Subtítulos `.srt` y `.ass` sueltos junto al vídeo.
+//! Subtítulos `.srt`, `.ass`, `.ssa` y `.sub` sueltos junto al vídeo y en sus
+//! subcarpetas.
 //!
-//! Se reconocen `<vídeo>.srt` y `<vídeo>.<sufijos>.srt` (igual con `.ass`),
-//! donde los sufijos indican el idioma (`es`, `spa`, `español`, `pt-BR`) o una
-//! marca (`forced`, `sdh`, `default`). Los originales no se tocan: en la carpeta de trabajo se
-//! deja una copia en UTF-8.
+//! Un `.sub` puede ser MicroDVD (texto) o VobSub (imágenes, con su `.idx`); se
+//! decide por el contenido.
+//!
+//! Se reconocen `<vídeo>.srt` y `<vídeo>.<sufijos>.srt` (igual con las demás
+//! extensiones), donde los sufijos indican el idioma (`es`, `spa`, `español`, `pt-BR`) o una
+//! marca (`forced`, `sdh`, `default`). En subcarpetas se admiten además otros
+//! nombres (`Subs/2_English.srt`) cuando se sabe de qué vídeo son (ver
+//! [`find`]). Los originales no se tocan: en la carpeta de trabajo se deja una
+//! copia en UTF-8.
 
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+use crate::folders;
 use crate::resume;
+use crate::tools;
 use crate::tracks::Tags;
+
+/// Tamaño máximo del `.sub` de un VobSub.
+const MAX_VOBSUB_BYTES: u64 = 500 * 1024 * 1024;
+
+/// Comienzo de un `.sub` de VobSub (cabecera de paquete MPEG).
+const PACK_HEADER: [u8; 4] = [0, 0, 1, 0xBA];
+
+/// Extensiones de los archivos de vídeo.
+const VIDEO_EXTENSIONS: [&str; 18] = [
+    "mkv", "mp4", "m4v", "avi", "mov", "mpg", "mpeg", "ts", "m2ts", "mts", "vob", "wmv", "flv",
+    "webm", "ogv", "3gp", "divx", "rmvb",
+];
+
+/// Nombres habituales de las carpetas de subtítulos.
+const SUBTITLE_FOLDERS: [&str; 8] = [
+    "sub",
+    "subs",
+    "subtitle",
+    "subtitles",
+    "subtitulo",
+    "subtitulos",
+    "subtítulo",
+    "subtítulos",
+];
 
 /// Tamaño máximo: un archivo mayor no es de subtítulos.
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -84,21 +118,40 @@ pub enum Format {
     Srt,
     /// Advanced SubStation Alpha.
     Ass,
+    /// SubStation Alpha.
+    Ssa,
+    /// MicroDVD (`.sub` de texto).
+    MicroDvd,
+    /// VobSub (`.sub` de imágenes, con su `.idx`).
+    VobSub,
 }
 
 impl Format {
-    /// Formato de los archivos con `extension`, sin distinguir mayúsculas.
+    /// Formato de los archivos con `extension`, sin distinguir mayúsculas; `None`
+    /// en los `.sub`, que se deciden por su contenido.
     pub fn from_extension(extension: &str) -> Option<Self> {
-        [Format::Srt, Format::Ass]
+        [Format::Srt, Format::Ass, Format::Ssa]
             .into_iter()
             .find(|format| extension.eq_ignore_ascii_case(format.extension()))
     }
 
-    /// Extensión, que es también su nombre de formato en `ffmpeg`.
+    /// Extensión de sus archivos.
     pub fn extension(self) -> &'static str {
         match self {
             Format::Srt => "srt",
             Format::Ass => "ass",
+            Format::Ssa => "ssa",
+            Format::MicroDvd | Format::VobSub => "sub",
+        }
+    }
+
+    /// Nombre de su formato de entrada en `ffmpeg`.
+    pub fn demuxer(self) -> &'static str {
+        match self {
+            Format::Srt => "srt",
+            Format::Ass | Format::Ssa => "ass",
+            Format::MicroDvd => "microdvd",
+            Format::VobSub => "vobsub",
         }
     }
 
@@ -106,7 +159,9 @@ impl Format {
     pub fn codec(self) -> &'static str {
         match self {
             Format::Srt => "subrip",
-            Format::Ass => "ass",
+            Format::Ass | Format::Ssa => "ass",
+            Format::MicroDvd => "microdvd",
+            Format::VobSub => "dvd_subtitle",
         }
     }
 }
@@ -116,25 +171,25 @@ impl Format {
 pub struct Sidecar {
     /// Ruta del original.
     pub path: PathBuf,
+    /// Ruta relativa a la carpeta del vídeo.
+    pub relative: PathBuf,
     /// Formato, según su extensión.
     pub format: Format,
     /// Metadatos deducidos de su nombre.
     pub tags: Tags,
+    /// El `.idx` de un VobSub.
+    pub index_file: Option<PathBuf>,
 }
 
 impl Sidecar {
-    /// Nombre del archivo, para los avisos.
+    /// Ruta relativa a la carpeta del vídeo, para los avisos.
     pub(crate) fn name(&self) -> String {
-        self.path
-            .file_name()
-            .unwrap_or(self.path.as_os_str())
-            .to_string_lossy()
-            .into_owned()
+        self.relative.to_string_lossy().into_owned()
     }
 }
 
 /// Código de tres letras del idioma `text`, en minúsculas.
-fn language(text: &str) -> Option<&'static str> {
+pub(crate) fn language(text: &str) -> Option<&'static str> {
     LANGUAGES
         .iter()
         .find(|(code, aliases)| *code == text || aliases.contains(&text))
@@ -201,15 +256,127 @@ fn split_extension(name: &str) -> (&str, &str) {
         .unwrap_or((name, ""))
 }
 
-/// Formato de `name`, si es un archivo de subtítulos suelto.
-fn format_of(name: &str) -> Option<Format> {
-    Format::from_extension(split_extension(name).1)
+/// Indica si `name` es un archivo de subtítulos suelto.
+fn is_subtitle(name: &str) -> bool {
+    let extension = split_extension(name).1;
+    Format::from_extension(extension).is_some() || extension.eq_ignore_ascii_case("sub")
 }
 
-/// Busca los `.srt` y `.ass` de `input` en su carpeta, por orden de nombre.
+/// Indica si `line` es un texto de un MicroDVD: empieza por `{número}{número}`.
+fn is_microdvd(line: &str) -> bool {
+    fn number(text: &str) -> Option<&str> {
+        let (digits, rest) = text.strip_prefix('{')?.split_once('}')?;
+        let valid = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+        valid.then_some(rest)
+    }
+    number(line.trim_start()).and_then(number).is_some()
+}
+
+/// Formato del `.sub` `path`, según su contenido; `indexed` indica si tiene su
+/// `.idx`.
+fn sub_format(path: &Path, indexed: bool, name: &str) -> anyhow::Result<Format> {
+    let context = || format!("no se pudo leer {name}");
+    let mut reader = File::open(path).with_context(context)?.take(4);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).with_context(context)?;
+    if bytes == PACK_HEADER {
+        if indexed {
+            return Ok(Format::VobSub);
+        }
+        anyhow::bail!("{name} parece un subtítulo de DVD y falta su .idx");
+    }
+    reader.set_limit(MAX_BYTES);
+    reader.read_to_end(&mut bytes).with_context(context)?;
+    if decode(&bytes).0.lines().any(is_microdvd) {
+        return Ok(Format::MicroDvd);
+    }
+    anyhow::bail!("{name} no es un formato .sub admitido (MicroDVD o VobSub)")
+}
+
+/// Metadatos de un subtítulo que no lleva el nombre del vídeo, como
+/// `2_Latin American Spanish`.
+fn describe(base: &str) -> Tags {
+    const SEPARATORS: [char; 8] = ['_', '-', '.', ' ', '(', ')', '[', ']'];
+
+    let unnumbered = base.trim_start_matches(|letter: char| letter.is_ascii_digit());
+    let name = Some(unnumbered.trim_start_matches(['_', '-', '.', ' ']))
+        .filter(|name| name.len() < unnumbered.len() && !name.is_empty())
+        .unwrap_or(base);
+
+    let mut tags = Tags::default();
+    let (mut forced, mut impaired) = (false, false);
+    let mut others = Vec::new();
+    for part in base.split(SEPARATORS) {
+        if part.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let lower = part.to_lowercase();
+        match lower.as_str() {
+            "forced" | "forzado" | "forzados" => forced = true,
+            "sdh" | "cc" => impaired = true,
+            _ => others.push(lower),
+        }
+    }
+
+    // Los nombres de idioma tienen más de tres letras; los códigos, no.
+    let is_name = |part: &str| part.chars().count() > 3;
+    let mut unknown = false;
+    if let Some(code) = regional_language(name) {
+        tags.language = Some(code.to_string());
+        unknown = true;
+    } else {
+        for part in &others {
+            // Un código solo vale si va solo: `no` o `may` son palabras.
+            let code = language(part).filter(|_| is_name(part) || others.len() == 1);
+            match code {
+                Some(code) if tags.language.is_none() => tags.language = Some(code.to_string()),
+                _ => unknown = true,
+            }
+        }
+    }
+    if unknown || tags.language.is_none() {
+        tags.title = Some(name.to_string());
+    }
+
+    tags.flags = [("forced", forced), ("hearing_impaired", impaired)]
+        .into_iter()
+        .filter_map(|(flag, active)| active.then_some(flag))
+        .collect();
+    tags
+}
+
+/// Indica si el vídeo `name` de la carpeta principal puede tener sus propios
+/// subtítulos: no es la entrada, ni una salida del programa, ni una muestra.
+fn is_other_video(name: &str, input: &str, stem: &str) -> bool {
+    let name = name.to_lowercase();
+    let base = split_extension(&name).0;
+    let output = base
+        .strip_prefix(&format!("{}_restaurado", stem.to_lowercase()))
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest.strip_prefix('_').is_some_and(|number| {
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        });
+    name != input.to_lowercase() && base != "sample" && !output
+}
+
+/// Busca los `.srt`, `.ass`, `.ssa` y `.sub` de `input` en su carpeta y sus
+/// subcarpetas, por niveles y por ruta.
+///
+/// Los que llevan el nombre del vídeo se admiten en cualquier carpeta, salvo que
+/// en una subcarpeta haya un vídeo con ese nombre; de los que se llaman igual,
+/// solo los de la carpeta más cercana. Los demás, solo en subcarpetas sin vídeos
+/// que estén dentro de una llamada como el vídeo o, si no hay otros vídeos en la
+/// principal, dentro de una de subtítulos.
 ///
 /// Devuelve también los avisos: nada de lo que falle aquí impide restaurar.
 pub fn find(input: &Path) -> (Vec<Sidecar>, Vec<String>) {
+    find_limited(input, folders::MAX_ENTRIES)
+}
+
+/// [`find`] leyendo como mucho `limit` entradas.
+fn find_limited(input: &Path, limit: usize) -> (Vec<Sidecar>, Vec<String>) {
     let mut found = Vec::new();
     let mut warnings = Vec::new();
     let (Some(dir), Some(stem)) = (input.parent(), input.file_stem()) else {
@@ -221,71 +388,157 @@ pub fn find(input: &Path) -> (Vec<Sidecar>, Vec<String>) {
         dir
     };
     let stem = stem.to_string_lossy();
+    let lower_stem = stem.to_lowercase();
+    let input_name = input.file_name().unwrap_or_default().to_string_lossy();
 
-    let listing = fs::read_dir(dir).and_then(|entries| {
-        entries
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<Result<Vec<_>, _>>()
-    });
-    let mut files: Vec<(String, PathBuf)> = match listing {
-        Ok(paths) => paths
-            .into_iter()
-            .filter(|path| path.is_file())
-            .filter_map(|path| {
-                let name = path.file_name()?.to_string_lossy().into_owned();
-                Some((name, path))
-            })
-            .collect(),
-        Err(error) => {
-            warnings.push(format!(
-                "no se pudieron buscar subtítulos sueltos en {}: {error}",
-                dir.display()
-            ));
-            return (found, warnings);
-        }
-    };
-    files.sort();
+    let walk = folders::walk(dir, limit);
+    if let Some(error) = &walk.error {
+        warnings.push(format!(
+            "no se pudieron buscar subtítulos sueltos en {}: {error}",
+            dir.display()
+        ));
+    }
+    if walk.truncated {
+        warnings.push(
+            "la carpeta del vídeo tiene demasiados archivos y no se revisó entera; puede \
+             faltar algún subtítulo suelto"
+                .to_string(),
+        );
+    }
+    let files: Vec<(String, &PathBuf, &Path)> = walk
+        .files
+        .iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            Some((name, path, path.parent().unwrap_or(dir)))
+        })
+        .collect();
 
-    for (name, path) in &files {
-        let Some(format) = format_of(name) else {
+    // Lo que hay en cada carpeta, para no recorrer la lista con cada subtítulo.
+    let mut companions = HashSet::new();
+    let mut videos = HashSet::new();
+    let mut namesakes = HashSet::new();
+    let mut other_videos = false;
+    let mut indexes = HashMap::new();
+    for (name, path, folder) in &files {
+        if is_subtitle(name) {
             continue;
-        };
-        let base = split_extension(name).0;
-        let tags = if base.eq_ignore_ascii_case(&stem) {
-            Some(Tags::default())
-        } else {
-            let matches = base
-                .get(..stem.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(&stem));
-            let Some(suffix) = base
-                .get(stem.len()..)
-                .filter(|_| matches)
-                .and_then(|rest| rest.strip_prefix('.'))
-            else {
+        }
+        let (base, extension) = split_extension(name);
+        // Un `.idx` acompaña a su `.sub`; no es «otro archivo» de ese nombre.
+        if extension.eq_ignore_ascii_case("idx") {
+            indexes.insert((*folder, base.to_ascii_lowercase()), *path);
+            continue;
+        }
+        companions.insert((*folder, base.to_ascii_lowercase()));
+        if VIDEO_EXTENSIONS
+            .iter()
+            .any(|video| extension.eq_ignore_ascii_case(video))
+        {
+            videos.insert(*folder);
+            if base.eq_ignore_ascii_case(&stem) {
+                namesakes.insert(*folder);
+            }
+            other_videos |= *folder == dir && is_other_video(name, &input_name, &stem);
+        }
+    }
+
+    // Carpeta más cercana en la que está cada nombre.
+    let mut nearest = HashMap::new();
+    // Subtítulos que no se sabe de qué vídeo son, y la carpeta del primero.
+    let mut ambiguous = 0;
+    let mut ambiguous_folder = String::new();
+    for (name, path, folder) in &files {
+        let (path, folder) = (*path, *folder);
+        if !is_subtitle(name) {
+            continue;
+        }
+        let (base, extension) = split_extension(name);
+        let relative = path.strip_prefix(dir).unwrap_or(path).to_path_buf();
+        let suffix = base
+            .get(..stem.len())
+            .filter(|start| start.eq_ignore_ascii_case(&stem))
+            .and_then(|_| base.get(stem.len()..)?.strip_prefix('.'));
+
+        let tags = if suffix.is_some() || base.eq_ignore_ascii_case(&stem) {
+            if folder != dir && namesakes.contains(folder) || !path.is_file() {
                 continue;
-            };
-            parse_suffix(suffix)
+            }
+            if *nearest.entry(name.to_lowercase()).or_insert(folder) != folder {
+                continue;
+            }
+            suffix.map_or_else(|| Some(Tags::default()), parse_suffix)
+        } else {
+            if folder == dir || videos.contains(folder) {
+                continue;
+            }
+            let folders: Vec<String> = relative
+                .parent()
+                .into_iter()
+                .flat_map(Path::components)
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let own = folders.iter().any(|part| part.to_lowercase() == lower_stem);
+            let shared = folders
+                .first()
+                .filter(|first| SUBTITLE_FOLDERS.contains(&first.to_lowercase().as_str()));
+            if !own && shared.is_none() || !path.is_file() {
+                continue;
+            }
+            if !own && other_videos {
+                if ambiguous == 0 {
+                    ambiguous_folder = shared.cloned().unwrap_or_default();
+                }
+                ambiguous += 1;
+                continue;
+            }
+            Some(describe(base))
         };
 
-        if let Some(tags) = tags {
-            found.push(Sidecar {
-                path: path.clone(),
-                format,
-                tags,
-            });
+        let key = (folder, base.to_ascii_lowercase());
+        let Some(tags) = tags else {
+            // Si hay otro archivo con ese mismo nombre, el subtítulo es suyo.
+            if !companions.contains(&key) {
+                let shown = relative.display();
+                let extension = extension.to_ascii_lowercase();
+                warnings.push(format!(
+                    "se ignora {shown}: no se reconoce su sufijo; usa, por ejemplo, \
+                     {stem}.es.{extension}"
+                ));
+            }
             continue;
-        }
-        // Si hay otro archivo con ese mismo nombre, el subtítulo es suyo.
-        let belongs_elsewhere = files.iter().any(|(other, _)| {
-            format_of(other).is_none() && split_extension(other).0.eq_ignore_ascii_case(base)
+        };
+        let index_file = indexes.get(&key).filter(|index| index.is_file());
+        let format = match Format::from_extension(extension) {
+            Some(format) => format,
+            None => match sub_format(path, index_file.is_some(), &relative.to_string_lossy()) {
+                Ok(format) => format,
+                Err(error) => {
+                    warnings.push(format!("{error:#}"));
+                    continue;
+                }
+            },
+        };
+        found.push(Sidecar {
+            path: path.clone(),
+            relative,
+            format,
+            tags,
+            index_file: index_file
+                .filter(|_| format == Format::VobSub)
+                .map(|&index| index.clone()),
         });
-        if !belongs_elsewhere {
-            let extension = format.extension();
-            warnings.push(format!(
-                "se ignora {name}: no se reconoce su sufijo; usa, por ejemplo, \
-                 {stem}.es.{extension}"
-            ));
-        }
+    }
+    if ambiguous > 0 {
+        let (verb, noun, be, give) = if ambiguous == 1 {
+            ("incluye", "subtítulo", "es", "ponle")
+        } else {
+            ("incluyen", "subtítulos", "son", "ponles")
+        };
+        warnings.push(format!(
+            "no se {verb} {ambiguous} {noun} de {ambiguous_folder} porque hay varios vídeos y \
+             no se sabe de cuál {be}; {give} el nombre del vídeo, por ejemplo {stem}.es.srt"
+        ));
     }
     (found, warnings)
 }
@@ -349,26 +602,95 @@ fn is_dialogue(line: &str) -> bool {
 pub fn prepare(sidecar: &Sidecar, dir: &Path, index: usize) -> anyhow::Result<bool> {
     let name = sidecar.name();
     let context = || format!("no se pudo leer {name}");
-    if fs::metadata(&sidecar.path).with_context(context)?.len() > MAX_BYTES {
+    let copy_context = || format!("no se pudo copiar {name}");
+    let size = fs::metadata(&sidecar.path).with_context(context)?.len();
+    let copy = dir.join(resume::subtitle_name(index, sidecar.format));
+
+    if sidecar.format == Format::VobSub {
+        let Some(idx) = &sidecar.index_file else {
+            anyhow::bail!("{name} parece un subtítulo de DVD y falta su .idx");
+        };
+        if size > MAX_VOBSUB_BYTES {
+            anyhow::bail!("{name} supera los 500 MB");
+        }
+        if fs::metadata(idx).with_context(context)?.len() > MAX_BYTES {
+            anyhow::bail!("el .idx de {name} supera los 20 MB");
+        }
+        let text = fs::read(idx).with_context(context)?;
+        fs::write(dir.join(resume::subtitle_index_name(index)), text).with_context(copy_context)?;
+        // Por partes y sin `fs::copy`, que copiaría el permiso de solo lectura.
+        File::open(&sidecar.path)
+            .and_then(|mut source| {
+                File::create(&copy).and_then(|mut target| io::copy(&mut source, &mut target))
+            })
+            .with_context(copy_context)?;
+        return Ok(false);
+    }
+
+    if size > MAX_BYTES {
         anyhow::bail!("{name} supera los 20 MB");
     }
     let (text, assumed) = decode(&fs::read(&sidecar.path).with_context(context)?);
     let (complete, mark) = match sidecar.format {
         Format::Srt => (text.contains("-->"), "-->"),
-        Format::Ass => (text.lines().any(is_dialogue), "Dialogue:"),
+        Format::Ass | Format::Ssa => (text.lines().any(is_dialogue), "Dialogue:"),
+        // VobSub ya se ha copiado.
+        Format::MicroDvd | Format::VobSub => (text.lines().any(is_microdvd), "{inicio}{fin}"),
     };
     if !complete {
         anyhow::bail!("{name} no contiene ningún subtítulo (falta «{mark}»)");
     }
-    fs::write(dir.join(resume::subtitle_name(index, sidecar.format)), text)
-        .with_context(|| format!("no se pudo copiar {name}"))?;
+    fs::write(copy, text).with_context(copy_context)?;
     Ok(assumed)
+}
+
+/// Metadatos de cada subtítulo del VobSub `sidecar`, ya copiado en `dir` con el
+/// número `index`.
+///
+/// El idioma del nombre solo vale si hay un único flujo; el título y las marcas,
+/// para todos.
+///
+/// # Errores
+///
+/// Falla si `ffprobe` no encuentra ningún subtítulo.
+pub fn vobsub_tracks(
+    ffprobe: &Path,
+    sidecar: &Sidecar,
+    dir: &Path,
+    index: usize,
+) -> anyhow::Result<Vec<Tags>> {
+    let name = sidecar.name();
+    let context = || format!("no se pudo leer ningún subtítulo de {name}");
+    let streams = tools::probe_streams_with(
+        ffprobe,
+        &dir.join(resume::subtitle_index_name(index)),
+        "s",
+        "stream=index:stream_tags=language",
+        &["-f", "vobsub"],
+    )
+    .with_context(context)?;
+    if streams.is_empty() {
+        anyhow::bail!(context());
+    }
+
+    let single = streams.len() == 1;
+    Ok(streams
+        .iter()
+        .map(|entries| {
+            let own = Tags::from_entries(entries)
+                .language
+                .and_then(|code| language(&code.to_lowercase()))
+                .map(str::to_string);
+            let mut tags = sidecar.tags.clone();
+            tags.language = if single { tags.language.or(own) } else { own };
+            tags
+        })
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
 
     fn tags(language: Option<&str>, title: Option<&str>, flags: &[&'static str]) -> Tags {
         Tags {
@@ -381,13 +703,191 @@ mod tests {
     fn folder(names: &[&str]) -> tempfile::TempDir {
         let tmp = tempfile::tempdir().expect("directorio temporal");
         for name in names {
-            fs::write(tmp.path().join(name), b"x").expect("crear archivo");
+            let path = tmp.path().join(name);
+            fs::create_dir_all(path.parent().expect("carpeta")).expect("crear carpeta");
+            fs::write(path, b"x").expect("crear archivo");
         }
         tmp
     }
 
+    /// Nombres hallados, con `/` como separador en cualquier sistema.
     fn names(found: &[Sidecar]) -> Vec<String> {
-        found.iter().map(Sidecar::name).collect()
+        found
+            .iter()
+            .map(|sidecar| sidecar.name().replace('\\', "/"))
+            .collect()
+    }
+
+    #[test]
+    fn busca_en_las_subcarpetas() {
+        let tmp = folder(&[
+            "peli.avi",
+            "Subs/peli.es.srt",
+            "Subs/Español/peli.ass",
+            "a/b/c/d/peli.srt",
+        ]);
+
+        let (found, warnings) = find(&tmp.path().join("peli.avi"));
+
+        assert_eq!(names(&found), ["Subs/peli.es.srt", "Subs/Español/peli.ass"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn ignora_los_de_un_video_con_el_mismo_nombre() {
+        let tmp = folder(&[
+            "peli.avi",
+            "Otra/Peli.AVI",
+            "Otra/peli.srt",
+            "Otra/peli.es.srt",
+            "Otra/peli.raro.srt",
+            "Info/peli.nfo",
+            "Info/peli.jpg",
+            "Info/peli.es.srt",
+        ]);
+
+        let (found, warnings) = find(&tmp.path().join("peli.avi"));
+
+        assert_eq!(names(&found), ["Info/peli.es.srt"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn de_los_repetidos_gana_el_cercano() {
+        let tmp = folder(&[
+            "peli.avi",
+            "peli.es.srt",
+            "Subs/Peli.ES.srt",
+            "Subs/peli.raro.srt",
+            "Subs/Mas/peli.raro.srt",
+            "Subs/Mas/peli.es.srt",
+        ]);
+
+        let (found, warnings) = find(&tmp.path().join("peli.avi"));
+
+        assert_eq!(names(&found), ["peli.es.srt"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let shown = Path::new("Subs").join("peli.raro.srt");
+        assert!(
+            warnings[0].contains(&shown.display().to_string()),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn avisa_si_no_revisa_la_carpeta_entera() {
+        let tmp = folder(&["peli.srt", "peli.es.srt", "peli.fr.srt"]);
+        let input = tmp.path().join("peli.avi");
+
+        let (found, warnings) = find_limited(&input, 2);
+
+        assert_eq!(found.len(), 2);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("demasiados archivos"), "{warnings:?}");
+        assert!(find_limited(&input, 3).1.is_empty());
+    }
+
+    #[test]
+    fn admite_otros_nombres_en_carpetas_del_video() {
+        let tmp = folder(&[
+            "peli.avi",
+            "otro.avi",
+            "Subs/Peli/2_English.srt",
+            "peli/English.srt",
+        ]);
+
+        let (found, warnings) = find(&tmp.path().join("peli.avi"));
+
+        assert_eq!(
+            names(&found),
+            ["peli/English.srt", "Subs/Peli/2_English.srt"]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn admite_otros_nombres_en_subtitulos_si_hay_un_solo_video() {
+        let tmp = folder(&[
+            "Peli.avi",
+            "Peli_restaurado.mp4",
+            "peli_restaurado_2.mkv",
+            "Sample.mkv",
+            "Subs/2_English.srt",
+            "Subs/peli/2_English.srt",
+            "subtítulos/3_es.ass",
+        ]);
+
+        let (found, warnings) = find(&tmp.path().join("Peli.avi"));
+
+        assert_eq!(
+            names(&found),
+            [
+                "Subs/2_English.srt",
+                "subtítulos/3_es.ass",
+                "Subs/peli/2_English.srt"
+            ]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn con_varios_videos_avisa_una_sola_vez() {
+        let tmp = folder(&[
+            "peli.avi",
+            "otro.mkv",
+            "Subs/2_English.srt",
+            "Subs/3_es.srt",
+        ]);
+
+        let (found, warnings) = find(&tmp.path().join("peli.avi"));
+
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        for expected in ["2 subtítulos de Subs", "peli.es.srt"] {
+            assert!(warnings[0].contains(expected), "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn ignora_otros_nombres_sin_saber_de_que_video_son() {
+        let tmp = folder(&[
+            "peli.avi",
+            "English.srt",
+            "Extras/English.srt",
+            "Extras/Subs/English.srt",
+            "Subs/otro.mp4",
+            "Subs/2_English.srt",
+            "peli/x.avi",
+            "peli/English.srt",
+        ]);
+
+        let (found, warnings) = find(&tmp.path().join("peli.avi"));
+
+        assert!(found.is_empty(), "{found:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn describe_los_otros_nombres() {
+        for (base, expected) in [
+            ("2_English", tags(Some("eng"), None, &[])),
+            (
+                "English (SDH)",
+                tags(Some("eng"), None, &["hearing_impaired"]),
+            ),
+            ("3_es", tags(Some("spa"), None, &[])),
+            ("2_No Subs", tags(None, Some("No Subs"), &[])),
+            ("2_pt-BR", tags(Some("por"), Some("pt-BR"), &[])),
+            ("es_419", tags(Some("spa"), Some("es_419"), &[])),
+            (
+                "Latin American Spanish",
+                tags(Some("spa"), Some("Latin American Spanish"), &[]),
+            ),
+            ("4_Spanish_forced", tags(Some("spa"), None, &["forced"])),
+            ("2", tags(None, Some("2"), &[])),
+        ] {
+            assert_eq!(describe(base), expected, "{base}");
+        }
     }
 
     #[test]
@@ -438,7 +938,7 @@ mod tests {
             "peli.raro.srt",
             "peli2.srt",
             "otra.es.srt",
-            "peli.es.sub",
+            "peli.es.idx",
         ]);
         fs::create_dir(tmp.path().join("peli.en.srt")).expect("crear carpeta");
 
@@ -466,11 +966,94 @@ mod tests {
 
         let (found, warnings) = find(&tmp.path().join("peli.avi"));
 
-        assert_eq!(names(&found), ["peli.ass", "peli.es.ASS", "peli.srt"]);
+        assert_eq!(
+            names(&found),
+            ["peli.ass", "peli.es.ASS", "peli.srt", "peli.ssa"]
+        );
         let formats: Vec<Format> = found.iter().map(|sidecar| sidecar.format).collect();
-        assert_eq!(formats, [Format::Ass, Format::Ass, Format::Srt]);
+        assert_eq!(
+            formats,
+            [Format::Ass, Format::Ass, Format::Srt, Format::Ssa]
+        );
         assert_eq!(found[1].tags, tags(Some("spa"), None, &[]));
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn un_sub_se_decide_por_su_contenido() {
+        let tmp = folder(&["peli.avi"]);
+        let dir = tmp.path();
+        let write = |name: &str, bytes: &[u8]| {
+            fs::write(dir.join(name), bytes).expect("escribir");
+        };
+        write("peli.SUB", b"\0\0\x01\xBAdatos");
+        write("PELI.idx", b"# VobSub");
+        write("peli.en.sub", b"{1}{1}23.976\n{25}{50}hola\n");
+        write("peli.es.Sub", b"\xEF\xBB\xBF{25}{50}se\xC3\xB1or\n");
+        write("peli.fr.sub", b"\0\0\x01\xBAsin idx");
+        write("peli.it.sub", b"00:00:01,000 --> 00:00:02,000\n");
+        // Solo, no es un subtítulo.
+        write("peli.de.idx", b"# VobSub");
+
+        let (found, warnings) = find(&dir.join("peli.avi"));
+
+        assert_eq!(names(&found), ["peli.SUB", "peli.en.sub", "peli.es.Sub"]);
+        let formats: Vec<Format> = found.iter().map(|sidecar| sidecar.format).collect();
+        assert_eq!(
+            formats,
+            [Format::VobSub, Format::MicroDvd, Format::MicroDvd]
+        );
+        assert_eq!(found[0].index_file, Some(dir.join("PELI.idx")));
+        assert_eq!(found[1].index_file, None);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("peli.fr.sub") && warnings[0].contains("falta su .idx"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains("peli.it.sub") && warnings[1].contains("MicroDVD o VobSub"),
+            "{warnings:?}"
+        );
+
+        let work = tempfile::tempdir().expect("directorio temporal");
+        assert!(!prepare(&found[0], work.path(), 0).expect("preparar"));
+        for (copy, original) in [
+            ("subtitulo_00.sub", "peli.SUB"),
+            ("subtitulo_00.idx", "PELI.idx"),
+        ] {
+            assert_eq!(
+                fs::read(work.path().join(copy)).expect("copia"),
+                fs::read(dir.join(original)).expect("original"),
+                "{copy}"
+            );
+        }
+    }
+
+    #[test]
+    fn un_idx_no_justifica_un_sufijo() {
+        let tmp = folder(&["peli.avi", "peli.raro.srt", "peli.raro.idx"]);
+
+        let (found, warnings) = find(&tmp.path().join("peli.avi"));
+
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn reconoce_los_textos_de_microdvd() {
+        for line in ["{1}{1}23.976", "  {25}{50}hola"] {
+            assert!(is_microdvd(line), "{line}");
+        }
+        for line in [
+            "",
+            "{25}hola",
+            "{}{50}x",
+            "{a}{50}x",
+            "[25][50]x",
+            "x{1}{2}",
+        ] {
+            assert!(!is_microdvd(line), "{line}");
+        }
     }
 
     #[test]
@@ -490,8 +1073,10 @@ mod tests {
         let tmp = tempfile::tempdir().expect("directorio temporal");
         let sidecar = Sidecar {
             path: tmp.path().join("peli.ass"),
+            relative: "peli.ass".into(),
             format: Format::Ass,
             tags: Tags::default(),
+            index_file: None,
         };
 
         fs::write(&sidecar.path, "[Events]\n  DIALOGUE: 0,x\n").expect("escribir");
@@ -539,8 +1124,10 @@ mod tests {
         let tmp = tempfile::tempdir().expect("directorio temporal");
         let sidecar = Sidecar {
             path: tmp.path().join("peli.srt"),
+            relative: "peli.srt".into(),
             format: Format::Srt,
             tags: Tags::default(),
+            index_file: None,
         };
         let copy = tmp.path().join("subtitulo_03.srt");
 

@@ -109,6 +109,8 @@ pub enum Source {
         format: Format,
         /// Nombre del original.
         name: String,
+        /// `N` de `s:N` en el archivo (solo VobSub tiene más de uno).
+        stream: usize,
     },
 }
 
@@ -178,9 +180,11 @@ fn output_codec(codec: &str, container: Container) -> Option<&'static str> {
             "subrip" | "ass" | "ssa" | "webvtt" | "hdmv_pgs_subtitle" | "dvd_subtitle"
             | "dvb_subtitle",
         ) => Some("copy"),
-        (Container::Mkv, "mov_text" | "text") => Some("srt"),
+        (Container::Mkv, "mov_text" | "text" | "microdvd") => Some("srt"),
         (Container::Mp4, "mov_text") => Some("copy"),
-        (Container::Mp4, "subrip" | "ass" | "ssa" | "webvtt" | "text") => Some("mov_text"),
+        (Container::Mp4, "subrip" | "ass" | "ssa" | "webvtt" | "text" | "microdvd") => {
+            Some("mov_text")
+        }
         _ => None,
     }
 }
@@ -198,10 +202,15 @@ pub fn plan_subtitles(subtitles: &[Subtitle], container: Container) -> SubtitleP
     for subtitle in subtitles {
         let codec = subtitle.codec.as_str();
         let Some(output) = output_codec(codec, container) else {
-            if output_codec(codec, Container::Mkv).is_some() {
-                only_mkv.push(subtitle.label());
+            let list = if output_codec(codec, Container::Mkv).is_some() {
+                &mut only_mkv
             } else {
-                unsupported.push(subtitle.label());
+                &mut unsupported
+            };
+            // Un archivo con varios idiomas se nombra una sola vez.
+            let label = subtitle.label();
+            if !list.contains(&label) {
+                list.push(label);
             }
             continue;
         };
@@ -275,6 +284,7 @@ mod tests {
                 index: 0,
                 format: Format::Srt,
                 name: "peli.es.srt".to_string(),
+                stream: 0,
             },
             codec: "subrip".to_string(),
             tags: Tags::default(),
@@ -376,6 +386,36 @@ mod tests {
         assert!(unsupported.contains("pista 4 (eia_608)"), "{unsupported}");
         assert!(unstyled.contains("pista 5 (ass)"), "{unstyled}");
         assert!(unstyled.contains("estilos"), "{unstyled}");
+    }
+
+    #[test]
+    fn microdvd_se_convierte() {
+        assert_eq!(output_codec("microdvd", Container::Mkv), Some("srt"));
+        assert_eq!(output_codec("microdvd", Container::Mp4), Some("mov_text"));
+    }
+
+    #[test]
+    fn un_vobsub_con_varios_idiomas_se_nombra_una_vez() {
+        let list: Vec<Subtitle> = (0..2)
+            .map(|stream| Subtitle {
+                source: Source::File {
+                    index: 0,
+                    format: Format::VobSub,
+                    name: "peli.sub".to_string(),
+                    stream,
+                },
+                codec: "dvd_subtitle".to_string(),
+                tags: Tags::default(),
+            })
+            .collect();
+
+        let plan = plan_subtitles(&list, Container::Mp4);
+
+        assert!(plan.kept.is_empty());
+        let [warning] = plan.warnings.as_slice() else {
+            panic!("{:?}", plan.warnings);
+        };
+        assert_eq!(warning.matches("peli.sub").count(), 1, "{warning}");
     }
 
     #[test]

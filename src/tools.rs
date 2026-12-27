@@ -432,7 +432,22 @@ pub(crate) fn probe_streams(
     selector: &str,
     entries: &str,
 ) -> anyhow::Result<Vec<HashMap<String, String>>> {
-    probe_output(ffprobe, input, selector, entries, &[]).map(|output| parse_streams(&output))
+    probe_streams_with(ffprobe, input, selector, entries, &[])
+}
+
+/// [`probe_streams`] con los argumentos `extra` para leer la entrada.
+///
+/// # Errores
+///
+/// Los mismos que [`probe_entries`].
+pub(crate) fn probe_streams_with(
+    ffprobe: &Path,
+    input: &Path,
+    selector: &str,
+    entries: &str,
+    extra: &[&str],
+) -> anyhow::Result<Vec<HashMap<String, String>>> {
+    probe_output(ffprobe, input, selector, entries, extra).map(|output| parse_streams(&output))
 }
 
 /// Ejecuta `ffprobe` y devuelve su salida estándar.
