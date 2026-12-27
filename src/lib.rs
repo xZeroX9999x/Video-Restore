@@ -3,6 +3,7 @@
 //! El núcleo no depende de bibliotecas gráficas, de modo que puede compilarse
 //! sin la feature `gui` (modo headless, por ejemplo en Android ARM64).
 
+pub mod ai;
 pub mod audio;
 pub mod chunker;
 pub mod encoder;

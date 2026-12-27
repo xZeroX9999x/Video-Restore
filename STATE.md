@@ -1,7 +1,7 @@
 # STATE.md — Seguimiento persistente de `vidrestore-rs`
 
-**Estado Global:** `FASE 3 - PENDIENTE`
-**Tarea Activa:** `T3.1`
+**Estado Global:** `FASE 3 - EN CURSO`
+**Tarea Activa:** `T3.2` (en paralelo: scripts de `T4.2`)
 
 ## Decisiones de Arquitectura
 
@@ -38,7 +38,7 @@
 - [x] `T2.2`: Implementar `src/audio.rs` (restauración de audio y sondeo de pista) y `src/chunker.rs` (sondeo de FPS vía `ffprobe` y segmentación CFR segura por bloques de N segundos).
 
 ### Fase 3 — Motor IA Vulkan y Orquestador de Pipeline
-- [ ] `T3.1`: Implementar `src/ai.rs` (extracción de frames, ejecución de Real-ESRGAN y RIFE con borrado inmediato de temporales por segmento y fallback Lanczos).
+- [x] `T3.1`: Implementar `src/ai.rs` (extracción de frames, ejecución de Real-ESRGAN y RIFE con borrado inmediato de temporales por segmento y fallback Lanczos).
 - [ ] `T3.2`: Implementar `src/pipeline.rs` y `src/cli.rs` uniendo las 5 etapas, ensamblaje final `concat` + audio y reporte de progreso estructurado (porcentaje por chunk y ETA).
 
 ### Fase 4 — Experiencia Windows (GUI + Portabilidad)
@@ -79,3 +79,8 @@
 - `src/chunker.rs`: `-ss` directo pierde fotogramas en MPG/TS; se salta 10 s antes y se recorta con `fps=...:start_time`. Los segmentos coinciden fotograma a fotograma con el video continuo (MKV, MP4, MPG, TS).
 - `src/audio.rs`: audio entero en dos pasadas (`measure` y `restore_chain`) a -16 LUFS. El AAC de ffmpeg 9.1 puede colgarse con su coder por defecto: usar siempre `encode_args` (`-aac_coder fast`).
 - Para T3.x: con `-copyts` cada segmento empieza en su instante absoluto (normalizar con `setpts=PTS-STARTPTS` si se codifica); vigilar los procesos de ffmpeg que dejen de avanzar y cerrarlos con kill (el cuelgue ignora SIGTERM). Los tests con `--include-ignored` tardan unos 45 s.
+
+### 2026-12-27 — T3.1
+- `src/ai.rs`: `detect_super_resolution`/`detect_interpolator` prueban el motor de verdad (modelos, GPU, imágenes negras); `process_chunk` extrae, escala e interpola borrando cada etapa. `None` o `is_end()` indican que el video acabó antes de lo previsto (audio más largo).
+- `tools::run_monitored`: cancelación y cierre de procesos sin avance. Gates y 68 tests pasan, con binarios de IA SIMULADOS.
+- PENDIENTE en Windows: validar Real-ESRGAN y RIFE reales y medir velocidad; `realesrgan-x4plus` (aggressive/nuclear) puede tardar muchas horas o días por película.

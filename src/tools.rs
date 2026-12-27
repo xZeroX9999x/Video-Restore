@@ -5,11 +5,26 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::fs;
+use std::error::Error;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{self, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
+
+/// Intervalo entre consultas a un proceso vigilado.
+const MONITOR_POLL: Duration = Duration::from_millis(100);
+
+/// Intervalo entre consultas del avance de un proceso vigilado.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bytes finales de `stderr` que se incluyen en los errores.
+const STDERR_TAIL: u64 = 2048;
 
 /// Binario externo que puede usar el programa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,6 +157,140 @@ pub(crate) fn command(program: &Path) -> Command {
     command
 }
 
+/// Error que indica que el usuario canceló la operación.
+///
+/// Se reconoce con `error.downcast_ref::<Cancelled>()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("operación cancelada")
+    }
+}
+
+impl Error for Cancelled {}
+
+/// Proceso hijo que se cierra y se recoge al soltarlo, también ante un pánico.
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        // Si el proceso ya se recogió, `kill` no envía ninguna señal.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Ejecuta `command` vigilando que avance y que no se cancele.
+///
+/// `progress` devuelve una medida del trabajo hecho; se consulta cada segundo y
+/// una última vez si el proceso termina bien. La salida estándar se descarta.
+///
+/// # Errores
+///
+/// Falla si el proceso no arranca o termina con error, si la medida no cambia
+/// durante `stall` o, con [`Cancelled`], si `cancel` pasa a `true`. En los dos
+/// últimos casos el proceso se mata.
+pub(crate) fn run_monitored(
+    mut command: Command,
+    cancel: &AtomicBool,
+    stall: Duration,
+    progress: &mut dyn FnMut() -> u64,
+) -> anyhow::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Cancelled.into());
+    }
+
+    let program = Path::new(command.get_program())
+        .file_name()
+        .unwrap_or(command.get_program())
+        .to_string_lossy()
+        .into_owned();
+    // Un archivo y no una tubería: sin nadie que la vacíe, el proceso se
+    // bloquearía al llenarla.
+    let mut stderr = tempfile::tempfile().context("no se pudo crear un archivo temporal")?;
+    let child_stderr = stderr
+        .try_clone()
+        .context("no se pudo duplicar el archivo temporal")?;
+    command.stdout(Stdio::null()).stderr(child_stderr);
+
+    let child = command
+        .spawn()
+        .with_context(|| format!("no se pudo ejecutar {program}"))?;
+    let mut child = ChildGuard(child);
+
+    let mut value = progress();
+    let mut changed = Instant::now();
+    let mut polled = changed;
+    let status = loop {
+        if let Some(status) = child
+            .0
+            .try_wait()
+            .with_context(|| format!("no se pudo consultar el estado de {program}"))?
+        {
+            break status;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
+
+        let stalled = changed.elapsed() >= stall;
+        if stalled || polled.elapsed() >= PROGRESS_INTERVAL {
+            let current = progress();
+            polled = Instant::now();
+            if current != value {
+                value = current;
+                changed = polled;
+            } else if stalled {
+                drop(child);
+                anyhow::bail!(
+                    "{program} se detuvo: sin avance durante {} s\n{}",
+                    stall.as_secs_f64(),
+                    stderr_tail(&mut stderr)
+                );
+            }
+        }
+        thread::sleep(MONITOR_POLL);
+    };
+
+    if !status.success() {
+        let code = status.code().map_or_else(
+            || status.to_string(),
+            |code| format!("código de salida {code}"),
+        );
+        anyhow::bail!(
+            "{program} terminó con error ({code})\n{}",
+            stderr_tail(&mut stderr)
+        );
+    }
+
+    progress();
+    Ok(())
+}
+
+/// Últimas líneas escritas en `file`.
+///
+/// Si no se puede leer devuelve lo que haya: solo completa un mensaje de error.
+fn stderr_tail(file: &mut File) -> String {
+    let mut bytes = Vec::new();
+    if let Ok(length) = file.seek(SeekFrom::End(0))
+        && file
+            .seek(SeekFrom::Start(length.saturating_sub(STDERR_TAIL)))
+            .is_ok()
+    {
+        let _ = file.read_to_end(&mut bytes);
+    }
+
+    // Los contadores de progreso se reescriben con '\r'.
+    String::from_utf8_lossy(&bytes)
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Consulta con `ffprobe` las entradas `entries` de los flujos `stream`.
 ///
 /// Las claves devueltas llevan el prefijo de su sección (`stream.width`,
@@ -262,6 +411,84 @@ fn has_exec_permission(_meta: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod vigilado {
+        use super::*;
+
+        /// Plazo holgado para comprobar que no se espera al proceso.
+        const SOON: Duration = Duration::from_secs(10);
+
+        fn run(script: &str, cancel: &AtomicBool, stall: Duration) -> anyhow::Result<()> {
+            let mut shell = command(Path::new("sh"));
+            shell.args(["-c", script]);
+            run_monitored(shell, cancel, stall, &mut || 0)
+        }
+
+        #[test]
+        fn termina_bien() {
+            run("exit 0", &AtomicBool::new(false), SOON).expect("sin error");
+        }
+
+        #[test]
+        fn el_fallo_incluye_programa_codigo_y_stderr() {
+            let script = "echo uno >&2; printf 'dos\\rtres' >&2; exit 3";
+
+            let error = run(script, &AtomicBool::new(false), SOON)
+                .expect_err("debe fallar")
+                .to_string();
+
+            assert!(error.starts_with("sh "), "{error}");
+            assert!(error.contains("código de salida 3"), "{error}");
+            assert!(error.ends_with("uno\ndos\ntres"), "{error}");
+        }
+
+        #[test]
+        fn mata_el_proceso_sin_avance() {
+            let start = Instant::now();
+
+            let error = run(
+                "exec sleep 30",
+                &AtomicBool::new(false),
+                Duration::from_millis(300),
+            )
+            .expect_err("debe fallar")
+            .to_string();
+
+            assert!(error.contains("sin avance"), "{error}");
+            assert!(start.elapsed() < SOON);
+        }
+
+        #[test]
+        fn mata_el_proceso_al_cancelar() {
+            let cancel = AtomicBool::new(false);
+            let start = Instant::now();
+
+            let error = thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(300));
+                    cancel.store(true, Ordering::Relaxed);
+                });
+                run("exec sleep 30", &cancel, SOON * 3)
+            })
+            .expect_err("debe cancelarse");
+
+            assert!(error.downcast_ref::<Cancelled>().is_some(), "{error}");
+            assert!(start.elapsed() < SOON);
+        }
+
+        #[test]
+        fn mucho_stderr_no_bloquea() {
+            let script = "yes error | head -c 2000000 >&2; exit 1";
+
+            let error = run(script, &AtomicBool::new(false), SOON)
+                .expect_err("debe fallar")
+                .to_string();
+
+            assert!(error.contains("código de salida 1"), "{error}");
+            assert!(error.len() < 4096, "{}", error.len());
+        }
+    }
 
     #[test]
     fn parsea_las_secciones_con_prefijo() {
