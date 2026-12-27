@@ -4,7 +4,11 @@
 //! nombres internos: la cabecera, el directorio de tablas y la tabla `name`.
 //! Los archivos pueden estar dañados o ser hostiles, así que nada de lo que
 //! declaran se da por bueno.
+//!
+//! Se buscan en la carpeta del vídeo y en sus subcarpetas, con la profundidad y
+//! el número de archivos limitados (ver [`find`]).
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -32,7 +36,13 @@ const MAX_NAME: usize = 1024;
 /// Máximo de nombres distintos que se recogen de un archivo.
 const MAX_NAMES: usize = 256;
 
-/// Fuente encontrada junto al vídeo.
+/// Niveles de subcarpetas en los que se buscan fuentes.
+const MAX_DEPTH: usize = 3;
+
+/// Máximo de entradas de directorio que se leen en una búsqueda.
+const MAX_ENTRIES: usize = 20_000;
+
+/// Fuente encontrada en la carpeta del vídeo o en una subcarpeta.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Font {
     /// Ruta del original.
@@ -270,29 +280,92 @@ fn extension_of(path: &Path) -> Option<&'static str> {
         .find(|extension| found.eq_ignore_ascii_case(extension))
 }
 
-/// Fuentes de la carpeta `dir` que tienen alguno de los nombres `wanted`, por
-/// orden de archivo, y los nombres que no se han encontrado.
+/// Resultado de buscar fuentes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Search {
+    /// Fuentes que coinciden, de las más cercanas al vídeo a las más hondas.
+    pub fonts: Vec<Font>,
+    /// Nombres que no se han encontrado.
+    pub missing: Vec<String>,
+    /// Había más entradas que el límite y no se revisó todo.
+    pub truncated: bool,
+}
+
+/// Archivos de fuentes de `dir` y sus subcarpetas, por niveles y por ruta, tras
+/// leer como mucho `limit` entradas; indica si quedaron entradas sin leer.
+///
+/// No entra en enlaces a carpetas ni en carpetas ocultas.
+fn font_files(dir: &Path, limit: usize) -> (Vec<Font>, bool) {
+    let mut files = Vec::new();
+    let mut level = vec![dir.to_path_buf()];
+    let mut read = 0;
+    let mut truncated = false;
+
+    for depth in 0..=MAX_DEPTH {
+        let mut found = Vec::new();
+        let mut next = Vec::new();
+        'folders: for folder in &level {
+            let Ok(entries) = fs::read_dir(folder) else {
+                continue;
+            };
+            for entry in entries {
+                if read == limit {
+                    truncated = true;
+                    break 'folders;
+                }
+                read += 1;
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                // `file_type` no sigue los enlaces, así que no hay ciclos.
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if kind.is_dir() {
+                    let hidden = entry.file_name().as_encoded_bytes().starts_with(b".");
+                    if depth < MAX_DEPTH && !hidden {
+                        next.push(path);
+                    }
+                } else if let Some(extension) = extension_of(&path)
+                    && path.is_file()
+                {
+                    found.push(Font { path, extension });
+                }
+            }
+        }
+        found.sort_by(|a: &Font, b: &Font| a.path.cmp(&b.path));
+        files.extend(found);
+        if truncated {
+            break;
+        }
+        next.sort();
+        level = next;
+    }
+    (files, truncated)
+}
+
+/// Fuentes de la carpeta `dir` y sus subcarpetas que tienen alguno de los
+/// nombres `wanted`.
 ///
 /// Se incluyen todos los archivos que coincidan, para que entren la negrita y la
-/// cursiva de una familia. Los ilegibles se ignoran.
-pub fn find(dir: &Path, wanted: &[String]) -> (Vec<Font>, Vec<String>) {
+/// cursiva de una familia; de los que se llaman igual, solo el más cercano. Los
+/// ilegibles se ignoran. Se miran hasta 3 niveles de subcarpetas y 20 000
+/// entradas.
+pub fn find(dir: &Path, wanted: &[String]) -> Search {
+    find_limited(dir, wanted, MAX_ENTRIES)
+}
+
+/// [`find`] leyendo como mucho `limit` entradas.
+fn find_limited(dir: &Path, wanted: &[String], limit: usize) -> Search {
     if wanted.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Search::default();
     }
     let keys: Vec<String> = wanted.iter().map(|name| normalize(name)).collect();
     let mut matched = vec![false; keys.len()];
+    let mut taken = HashSet::new();
 
-    let mut files: Vec<Font> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let extension = extension_of(&path)?;
-            path.is_file().then_some(Font { path, extension })
-        })
-        .collect();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let (mut files, truncated) = font_files(dir, limit);
 
     files.retain(|font| {
         let small = fs::metadata(&font.path).is_ok_and(|data| data.len() <= MAX_FILE_BYTES);
@@ -300,14 +373,15 @@ pub fn find(dir: &Path, wanted: &[String]) -> (Vec<Font>, Vec<String>) {
             return false;
         };
         let internal: Vec<String> = internal.iter().map(|name| normalize(name)).collect();
-        let mut useful = false;
-        for (key, matched) in keys.iter().zip(&mut matched) {
-            if internal.contains(key) {
-                *matched = true;
-                useful = true;
-            }
+        let useful = keys.iter().any(|key| internal.contains(key));
+        // Uno más hondo con el mismo nombre no entra ni cuenta como hallado.
+        if !useful || !taken.insert(font.file_name().to_lowercase()) {
+            return false;
         }
-        useful
+        for (key, matched) in keys.iter().zip(&mut matched) {
+            *matched |= internal.contains(key);
+        }
+        true
     });
 
     let missing = wanted
@@ -316,7 +390,11 @@ pub fn find(dir: &Path, wanted: &[String]) -> (Vec<Font>, Vec<String>) {
         .filter(|&(_, matched)| !matched)
         .map(|(name, _)| name.clone())
         .collect();
-    (files, missing)
+    Search {
+        fonts: files,
+        missing,
+        truncated,
+    }
 }
 
 #[cfg(test)]
@@ -456,13 +534,99 @@ pub(crate) mod tests {
         fs::create_dir(tmp.path().join("d.ttf")).expect("crear carpeta");
         let wanted = ["CARTEL".to_string(), "Fantasma".to_string()];
 
-        let (found, missing) = find(tmp.path(), &wanted);
+        let Search {
+            fonts: found,
+            missing,
+            truncated,
+        } = find(tmp.path(), &wanted);
 
+        assert!(!truncated);
         let names: Vec<String> = found.iter().map(Font::file_name).collect();
         assert_eq!(names, ["a.ttc", "b negrita.TTF"]);
         assert_eq!(found[1].extension, "ttf");
         assert_eq!(found[1].mimetype(), "application/x-truetype-font");
         assert_eq!(missing, ["Fantasma"]);
-        assert_eq!(find(tmp.path(), &[]), (Vec::new(), Vec::new()));
+        assert_eq!(find(tmp.path(), &[]), Search::default());
+    }
+
+    /// Escribe una fuente de la familia `family` en `dir/path`.
+    fn place(dir: &Path, path: &str, family: &str) {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().expect("carpeta")).expect("crear carpeta");
+        fs::write(path, font(family)).expect("escribir");
+    }
+
+    /// Rutas halladas, relativas a `dir`.
+    fn relative(dir: &Path, search: &Search) -> Vec<PathBuf> {
+        search
+            .fonts
+            .iter()
+            .map(|font| font.path.strip_prefix(dir).expect("dentro").to_path_buf())
+            .collect()
+    }
+
+    #[test]
+    fn busca_en_las_subcarpetas_por_niveles() {
+        let tmp = tempfile::tempdir().expect("directorio temporal");
+        let dir = tmp.path();
+        place(dir, "fonts/negrita.ttf", "Cartel");
+        place(dir, "z.ttf", "Cartel");
+        place(dir, "a/b/c/honda.ttf", "Cartel");
+        place(dir, "a/b/c/d/demasiado.ttf", "Cartel");
+        place(dir, ".oculta/no.ttf", "Cartel");
+
+        let search = find(dir, &["Cartel".to_string()]);
+
+        assert_eq!(
+            relative(dir, &search),
+            ["z.ttf", "fonts/negrita.ttf", "a/b/c/honda.ttf"].map(PathBuf::from)
+        );
+        assert!(search.missing.is_empty());
+        assert!(!search.truncated, "la profundidad no cuenta");
+    }
+
+    #[test]
+    fn de_dos_con_el_mismo_nombre_gana_la_cercana() {
+        let tmp = tempfile::tempdir().expect("directorio temporal");
+        let dir = tmp.path();
+        place(dir, "a/Cartel.ttf", "Cartel");
+        place(dir, "cartel.TTF", "Cartel");
+        // La descartada no cuenta como hallada.
+        place(dir, "b/cartel.ttf", "Otra");
+
+        let search = find(dir, &["Cartel".to_string(), "Otra".to_string()]);
+
+        assert_eq!(relative(dir, &search), [PathBuf::from("cartel.TTF")]);
+        assert_eq!(search.missing, ["Otra"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_sigue_los_enlaces_a_carpetas() {
+        let tmp = tempfile::tempdir().expect("directorio temporal");
+        let dir = tmp.path();
+        place(dir, "cartel.ttf", "Cartel");
+        fs::create_dir(dir.join("sub")).expect("crear carpeta");
+        std::os::unix::fs::symlink(dir, dir.join("sub/arriba")).expect("enlazar");
+
+        let (files, truncated) = font_files(dir, 3);
+
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn avisa_si_alcanza_el_limite_de_entradas() {
+        let tmp = tempfile::tempdir().expect("directorio temporal");
+        let dir = tmp.path();
+        for name in ["a.ttf", "b.ttf", "c.ttf"] {
+            place(dir, name, "Cartel");
+        }
+        let wanted = ["Cartel".to_string()];
+
+        let cut = find_limited(dir, &wanted, 2);
+        assert_eq!(cut.fonts.len(), 2);
+        assert!(cut.truncated);
+        assert!(!find_limited(dir, &wanted, 3).truncated);
     }
 }

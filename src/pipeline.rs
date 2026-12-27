@@ -576,8 +576,8 @@ fn add_sidecars(
     }
 }
 
-/// Copia en `dir` las fuentes de la carpeta del vídeo que usan los `.ass`
-/// sueltos incluidos y que este no lleve ya adjuntas.
+/// Copia en `dir` las fuentes de la carpeta del vídeo y sus subcarpetas que usan
+/// los `.ass` sueltos incluidos y que este no lleve ya adjuntas.
 ///
 /// Devuelve las copias, con su original, y cuántos adjuntos tiene la entrada
 /// (cero si no hay copias).
@@ -636,16 +636,22 @@ fn add_fonts(
         }
     };
 
-    let (found, missing) = fonts::find(folder, &wanted);
-    if !missing.is_empty() {
+    let search = fonts::find(folder, &wanted);
+    if !search.missing.is_empty() {
+        let partial = if search.truncated {
+            " (la carpeta tiene demasiados archivos y no se revisó entera)"
+        } else {
+            ""
+        };
         reporter.warn(format!(
-            "fuentes que usan los .ass y no están junto al vídeo: {}; si no están instaladas \
-             ni dentro del vídeo, se verá otra letra",
-            missing.join(", ")
+            "fuentes que usan los .ass y no están en la carpeta del vídeo ni en sus \
+             subcarpetas: {}; si no están instaladas ni dentro del vídeo, se verá otra \
+             letra{partial}",
+            search.missing.join(", ")
         ));
     }
     let mut copies = Vec::new();
-    let new = found.into_iter().filter(|font| {
+    let new = search.fonts.into_iter().filter(|font| {
         let name = Some(font.file_name().to_lowercase());
         !attached.contains(&name)
     });
@@ -2125,14 +2131,20 @@ mod tests {
             dir.join("entrada.mkv")
         }
 
+        /// Archivos de `dir` y sus subcarpetas, con su ruta relativa.
         fn contents(dir: &Path) -> Vec<(OsString, Vec<u8>)> {
-            entries(dir)
-                .into_iter()
-                .map(|name| {
-                    let bytes = fs::read(dir.join(&name)).expect("leer");
-                    (name, bytes)
-                })
-                .collect()
+            let mut files = Vec::new();
+            for name in entries(dir) {
+                let path = dir.join(&name);
+                if path.is_dir() {
+                    files.extend(contents(&path).into_iter().map(|(inner, bytes)| {
+                        (Path::new(&name).join(inner).into_os_string(), bytes)
+                    }));
+                } else {
+                    files.push((name, fs::read(path).expect("leer")));
+                }
+            }
+            files
         }
 
         #[test]
@@ -2256,7 +2268,7 @@ mod tests {
         }
 
         /// Genera `entrada.mkv`, con un adjunto, un `.ass` suelto y dos fuentes:
-        /// la de su estilo y otra que no usa.
+        /// la de su estilo, en una subcarpeta, y otra que no usa.
         fn with_fonts(toolbox: &Toolbox, dir: &Path) -> PathBuf {
             fs::write(dir.join("previa.ttf"), crate::fonts::tests::font("Previa"))
                 .expect("escribir");
@@ -2277,8 +2289,10 @@ mod tests {
                        Effect, Text\n\
                        Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\fnFantasma}hola\n";
             fs::write(dir.join("entrada.es.ass"), ass).expect("escribir");
+            let nested = dir.join("Fuentes").join("negritas");
+            fs::create_dir_all(&nested).expect("crear carpeta");
             fs::write(
-                dir.join("Mi Cartel.ttf"),
+                nested.join("Mi Cartel.ttf"),
                 crate::fonts::tests::font("Cartel Nuevo"),
             )
             .expect("escribir");
@@ -2311,6 +2325,7 @@ mod tests {
                 let tmp = tempfile::tempdir().expect("directorio temporal");
                 let input = with_fonts(&toolbox, tmp.path());
                 let before = contents(tmp.path());
+                let top_level = entries(tmp.path()).len();
                 let options = Options {
                     container,
                     ..options(&input)
@@ -2318,9 +2333,9 @@ mod tests {
 
                 let (output, warnings) = restore_ok(&toolbox, &options);
 
-                let entries = "stream=index:stream_tags=filename,mimetype";
-                let attached = tools::probe_streams(&toolbox.ffprobe, &output, "t", entries)
-                    .expect("analizar");
+                let fields = "stream=index:stream_tags=filename,mimetype";
+                let attached =
+                    tools::probe_streams(&toolbox.ffprobe, &output, "t", fields).expect("analizar");
                 if container == Container::Mkv {
                     let tags = |key: &str| -> Vec<String> {
                         attached
@@ -2355,10 +2370,7 @@ mod tests {
                 let mut after = contents(tmp.path());
                 after.retain(|(name, _)| Some(name.as_os_str()) != output.file_name());
                 assert_eq!(after, before);
-                assert_eq!(
-                    fs::read_dir(tmp.path()).expect("leer").count(),
-                    before.len() + 1
-                );
+                assert_eq!(entries(tmp.path()).len(), top_level + 1);
             }
         }
 
