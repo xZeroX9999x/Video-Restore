@@ -15,6 +15,7 @@
 - `pipeline.rs`: orquestación de etapas, ensamblaje final y progreso.
 - `tracks.rs`: etiquetas de las pistas y plan de subtítulos según el contenedor.
 - `sidecar.rs`: búsqueda de `.srt` y `.ass` sueltos y conversión a UTF-8.
+- `fonts.rs`: fuentes que usa un `.ass` y búsqueda por nombre interno.
 - `gui.rs`: interfaz `eframe`/`egui`, solo con la feature `gui`.
 
 ## Entorno de Desarrollo
@@ -48,6 +49,7 @@
 - [x] `T3.4` (añadida a petición del usuario, 2026-12-27): Conservar todas las pistas de audio (restauradas una a una) y los subtítulos (`src/tracks.rs`), con idioma, título y marcas. Formato MP4/MKV elegible en la ventana.
 - [x] `T3.5` (añadida a petición del usuario, 2026-12-27): Incorporar los `.srt` sueltos junto al vídeo (`src/sidecar.rs`), con idioma y marcas según el nombre y conversión a UTF-8.
 - [x] `T3.6` (añadida a petición del usuario, 2026-12-27): Incorporar también los `.ass` sueltos, con sus estilos en MKV.
+- [x] `T3.7` (añadida a petición del usuario, 2026-12-27): Adjuntar en MKV las fuentes sueltas de la carpeta que usen los `.ass` sueltos (`src/fonts.rs`).
 
 ### Fase 4 — Experiencia Windows (GUI + Portabilidad)
 - [x] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
@@ -136,3 +138,8 @@
 - `sidecar::Format` (`Srt`, `Ass`): mismas reglas de nombre y codificación. En MKV se copian con sus estilos; en MP4 pasan a `mov_text` con aviso.
 - Gates, clippy (también Windows) y 137 tests pasan, con ffmpeg real.
 - Límites: las fuentes sueltas de la carpeta no se incorporan; `.ssa` y otros formatos se ignoran. Sin probar en Windows.
+
+### 2026-12-27 — T3.7
+- `src/fonts.rs`: solo en MKV y para `.ass` sueltos; adjunta las fuentes de la carpeta cuyo nombre interno coincida con `Fontname` o `\\fn`. Si la unión falla, se repite sin fuentes y después sin subtítulos.
+- Gates, clippy (también Windows) y 142 tests pasan, con ffmpeg real. Comprobado con fuentes reales (dos TTF y un TTC): adjuntos idénticos byte a byte.
+- Límites: sin subcarpetas; máximo 50 MB por fuente; no se analizan los ASS incrustados. El aviso de fuentes que faltan puede nombrar alguna que el vídeo ya lleve dentro. Sin probar en Windows.

@@ -24,9 +24,10 @@ use crate::audio::{self, AudioInfo};
 use crate::chunker::{self, Chunk, VideoInfo};
 use crate::encoder::{self, Codec, Encoder};
 use crate::filters::{self, FrameRate, Preset, Upscale};
+use crate::fonts::{self, Font};
 pub use crate::resume::SavedJob;
 use crate::resume::{self, Details, Identity, Segment, WorkDir};
-use crate::sidecar::{self, Sidecar};
+use crate::sidecar::{self, Format, Sidecar};
 use crate::tools::{self, Cancelled, Toolbox};
 use crate::tracks::{self, Container, Source, Subtitle, Tags};
 
@@ -436,6 +437,18 @@ fn restore(
     for warning in &subtitles.warnings {
         reporter.warn(warning.as_str());
     }
+    // Solo MKV admite adjuntos.
+    let (attached_fonts, original_attachments) = if container == Container::Mkv {
+        add_fonts(
+            &toolbox.ffprobe,
+            &input,
+            work_dir.path(),
+            &subtitles.kept,
+            &mut reporter,
+        )
+    } else {
+        (Vec::new(), 0)
+    };
     check(cancel)?;
 
     if audio_infos.is_empty() {
@@ -485,17 +498,28 @@ fn restore(
         audio: &audio,
         subtitles: &subtitles.kept,
         attachments: subtitles.attachments,
+        fonts: &attached_fonts,
+        original_attachments,
     };
-    let assembled = match work.assemble(&segments, included, &mut reporter) {
-        Ok(assembled) => assembled,
-        Err(error) if !included.subtitles.is_empty() && !is_cancelled(&error) => {
-            check(cancel)?;
+    // Si la unión falla, se prescinde primero de las fuentes y después de los
+    // subtítulos.
+    let assembled = loop {
+        let error = match work.assemble(&segments, included, &mut reporter) {
+            Ok(assembled) => break assembled,
+            Err(error) if is_cancelled(&error) => return Err(error),
+            Err(error) => error,
+        };
+        check(cancel)?;
+        if !included.fonts.is_empty() {
+            reporter.warn(format!("no se pudieron incluir las fuentes: {error:#}"));
+            included.fonts = &[];
+        } else if !included.subtitles.is_empty() {
             reporter.warn(format!("no se pudieron incluir los subtítulos: {error:#}"));
             included.subtitles = &[];
             included.attachments = false;
-            work.assemble(&segments, included, &mut reporter)?
+        } else {
+            return Err(error);
         }
-        Err(error) => return Err(error),
     };
     check(cancel)?;
 
@@ -552,6 +576,98 @@ fn add_sidecars(
     }
 }
 
+/// Copia en `dir` las fuentes de la carpeta del vídeo que usan los `.ass`
+/// sueltos incluidos y que este no lleve ya adjuntas.
+///
+/// Devuelve las copias, con su original, y cuántos adjuntos tiene la entrada
+/// (cero si no hay copias).
+fn add_fonts(
+    ffprobe: &Path,
+    input: &Path,
+    dir: &Path,
+    subtitles: &[(Subtitle, &'static str)],
+    reporter: &mut Reporter<'_>,
+) -> (Vec<(PathBuf, Font)>, usize) {
+    let none = (Vec::new(), 0);
+    let mut wanted: Vec<String> = Vec::new();
+    for (subtitle, _) in subtitles {
+        let Source::File {
+            index,
+            format: Format::Ass,
+            name,
+        } = &subtitle.source
+        else {
+            continue;
+        };
+        match fs::read_to_string(dir.join(resume::subtitle_name(*index, Format::Ass))) {
+            Ok(text) => {
+                for font in fonts::used(&text) {
+                    let key = fonts::normalize(&font);
+                    if wanted.iter().all(|other| fonts::normalize(other) != key) {
+                        wanted.push(font);
+                    }
+                }
+            }
+            Err(error) => {
+                reporter.warn(format!(
+                    "no se pudieron leer las fuentes de {name}: {error}"
+                ));
+            }
+        }
+    }
+    let Some(folder) = input.parent().filter(|_| !wanted.is_empty()) else {
+        return none;
+    };
+    let entries = "stream=index:stream_tags=filename";
+    let attached: Vec<Option<String>> = match tools::probe_streams(ffprobe, input, "t", entries) {
+        Ok(streams) => streams
+            .iter()
+            .map(|entries| {
+                entries
+                    .get("stream.TAG:filename")
+                    .map(|name| name.to_lowercase())
+            })
+            .collect(),
+        Err(error) => {
+            reporter.warn(format!(
+                "no se pudieron analizar los adjuntos y no se incluirán fuentes: {error:#}"
+            ));
+            return none;
+        }
+    };
+
+    let (found, missing) = fonts::find(folder, &wanted);
+    if !missing.is_empty() {
+        reporter.warn(format!(
+            "fuentes que usan los .ass y no están junto al vídeo: {}; si no están instaladas \
+             ni dentro del vídeo, se verá otra letra",
+            missing.join(", ")
+        ));
+    }
+    let mut copies = Vec::new();
+    let new = found.into_iter().filter(|font| {
+        let name = Some(font.file_name().to_lowercase());
+        !attached.contains(&name)
+    });
+    for (index, font) in new.enumerate() {
+        let copy = dir.join(resume::font_name(index, font.extension));
+        // Sin `fs::copy`, que copiaría también el permiso de solo lectura.
+        let copied = File::open(&font.path).and_then(|mut source| {
+            File::create(&copy).and_then(|mut target| io::copy(&mut source, &mut target))
+        });
+        match copied {
+            Ok(_) => copies.push((copy, font)),
+            Err(error) => {
+                reporter.warn(format!("se omite la fuente {}: {error}", font.file_name()))
+            }
+        }
+    }
+    if copies.is_empty() {
+        return none;
+    }
+    (copies, attached.len())
+}
+
 /// Separa las pistas de audio utilizables de los avisos de las que no lo son.
 ///
 /// # Errores
@@ -595,6 +711,21 @@ struct Tracks<'a> {
     subtitles: &'a [(Subtitle, &'static str)],
     /// Copiar los adjuntos de la entrada.
     attachments: bool,
+    /// Copias de las fuentes sueltas que se adjuntan, con su original.
+    fonts: &'a [(PathBuf, Font)],
+    /// Adjuntos de la entrada; solo se cuentan si hay fuentes sueltas.
+    original_attachments: usize,
+}
+
+impl Tracks<'_> {
+    /// Adjuntos de la entrada que se copian.
+    fn copied_attachments(&self) -> usize {
+        if self.attachments {
+            self.original_attachments
+        } else {
+            0
+        }
+    }
 }
 
 /// Parte del vídeo que cubren los segmentos guardados.
@@ -913,6 +1044,16 @@ impl Work<'_> {
         for (index, (subtitle, _)) in tracks.subtitles.iter().enumerate() {
             command.args(subtitle.tags.output_args('s', index));
         }
+        // Los adjuntos nuevos van detrás de los copiados de la entrada.
+        for (index, (copy, font)) in (tracks.copied_attachments()..).zip(tracks.fonts) {
+            command
+                .arg("-attach")
+                .arg(copy)
+                .arg(format!("-metadata:s:t:{index}"))
+                .arg(format!("mimetype={}", font.mimetype()))
+                .arg(format!("-metadata:s:t:{index}"))
+                .arg(format!("filename={}", font.file_name()));
+        }
         if tracks.container == Container::Mp4 {
             command
                 .args(["-movflags", "+faststart", "-video_track_timescale"])
@@ -1220,6 +1361,15 @@ fn verify_tracks(ffprobe: &Path, file: &Path, tracks: Tracks<'_>) -> anyhow::Res
             .len();
         if found != expected {
             anyhow::bail!("el resultado tiene {found} pistas de {name} en lugar de {expected}");
+        }
+    }
+    let expected = tracks.fonts.len() + tracks.copied_attachments();
+    if expected > 0 {
+        let found = tools::probe_streams(ffprobe, file, "t", "stream=index")
+            .context("no se pudo verificar el resultado")?
+            .len();
+        if found < expected {
+            anyhow::bail!("el resultado tiene {found} adjuntos en lugar de {expected}");
         }
     }
     Ok(())
@@ -2102,6 +2252,113 @@ mod tests {
                 after.retain(|(name, _)| Some(name.as_os_str()) != output.file_name());
                 assert_eq!(after, before);
                 assert_eq!(entries(tmp.path()).len(), before.len() + 1);
+            }
+        }
+
+        /// Genera `entrada.mkv`, con un adjunto, un `.ass` suelto y dos fuentes:
+        /// la de su estilo y otra que no usa.
+        fn with_fonts(toolbox: &Toolbox, dir: &Path) -> PathBuf {
+            fs::write(dir.join("previa.ttf"), crate::fonts::tests::font("Previa"))
+                .expect("escribir");
+            let args = "-f lavfi -t 7 -i testsrc2=s=64x48:r=25 \
+                        -f lavfi -t 7 -i sine=f=440:r=44100 \
+                        -attach previa.ttf \
+                        -metadata:s:t:0 mimetype=application/x-truetype-font \
+                        -c:v ffv1 -c:a pcm_s16le entrada.mkv";
+            let args: Vec<&str> = args.split_whitespace().collect();
+            ffmpeg(toolbox, dir, &args);
+            fs::remove_file(dir.join("previa.ttf")).expect("borrar");
+            let ass = "[Script Info]\nScriptType: v4.00+\n\n\
+                       [V4+ Styles]\n\
+                       Format: Name, Fontname, Fontsize\n\
+                       Style: Default,Cartel Nuevo,20\n\n\
+                       [Events]\n\
+                       Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, \
+                       Effect, Text\n\
+                       Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\fnFantasma}hola\n";
+            fs::write(dir.join("entrada.es.ass"), ass).expect("escribir");
+            fs::write(
+                dir.join("Mi Cartel.ttf"),
+                crate::fonts::tests::font("Cartel Nuevo"),
+            )
+            .expect("escribir");
+            fs::write(dir.join("otra.otf"), crate::fonts::tests::font("Otra")).expect("escribir");
+            dir.join("entrada.mkv")
+        }
+
+        /// El adjunto `t:index` de `file`.
+        fn attachment(toolbox: &Toolbox, file: &Path, index: usize) -> Vec<u8> {
+            let tmp = tempfile::tempdir().expect("directorio temporal");
+            let dumped = tmp.path().join("adjunto");
+            let output = tools::command(&toolbox.ffmpeg)
+                .args(["-v", "error", "-nostdin", "-y"])
+                .arg(format!("-dump_attachment:t:{index}"))
+                .arg(&dumped)
+                .arg("-i")
+                .arg(file)
+                .args(["-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"])
+                .output()
+                .expect("ejecutar ffmpeg");
+            assert!(output.status.success());
+            fs::read(dumped).expect("leer el adjunto")
+        }
+
+        #[test]
+        #[ignore = "requiere ffmpeg en el PATH"]
+        fn adjunta_las_fuentes_de_los_ass_sueltos() {
+            let toolbox = toolbox();
+            for container in [Container::Mkv, Container::Mp4] {
+                let tmp = tempfile::tempdir().expect("directorio temporal");
+                let input = with_fonts(&toolbox, tmp.path());
+                let before = contents(tmp.path());
+                let options = Options {
+                    container,
+                    ..options(&input)
+                };
+
+                let (output, warnings) = restore_ok(&toolbox, &options);
+
+                let entries = "stream=index:stream_tags=filename,mimetype";
+                let attached = tools::probe_streams(&toolbox.ffprobe, &output, "t", entries)
+                    .expect("analizar");
+                if container == Container::Mkv {
+                    let tags = |key: &str| -> Vec<String> {
+                        attached
+                            .iter()
+                            .map(|stream| stream.get(key).cloned().unwrap_or_default())
+                            .collect()
+                    };
+                    assert_eq!(tags("stream.TAG:filename"), ["previa.ttf", "Mi Cartel.ttf"]);
+                    assert_eq!(
+                        tags("stream.TAG:mimetype"),
+                        ["application/x-truetype-font"; 2]
+                    );
+                    for (index, family) in ["Previa", "Cartel Nuevo"].into_iter().enumerate() {
+                        assert_eq!(
+                            attachment(&toolbox, &output, index),
+                            crate::fonts::tests::font(family),
+                            "{family}"
+                        );
+                    }
+                    assert!(
+                        warnings.iter().any(|warning| warning.contains("Fantasma")
+                            && !warning.contains("Cartel Nuevo")),
+                        "{warnings:?}"
+                    );
+                } else {
+                    assert!(attached.is_empty(), "{attached:?}");
+                    assert!(
+                        !warnings.iter().any(|warning| warning.contains("fuentes")),
+                        "{warnings:?}"
+                    );
+                }
+                let mut after = contents(tmp.path());
+                after.retain(|(name, _)| Some(name.as_os_str()) != output.file_name());
+                assert_eq!(after, before);
+                assert_eq!(
+                    fs::read_dir(tmp.path()).expect("leer").count(),
+                    before.len() + 1
+                );
             }
         }
 

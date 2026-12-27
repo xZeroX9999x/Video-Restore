@@ -140,7 +140,10 @@ el vídeo. Para `peli.avi`:
 | `peli.es.forced.srt` | Español, forzados |
 | `peli.en.sdh.srt` | Inglés, para sordos |
 
-Con `.ass` los nombres son iguales; sus estilos solo se conservan en MKV.
+Con `.ass` los nombres son iguales; sus estilos solo se conservan en MKV. En ese
+formato se adjuntan también las fuentes `.ttf`, `.otf` y `.ttc` de la misma
+carpeta que use algún `.ass` suelto. Se reconocen por su nombre interno, no por
+el del archivo, y se avisa de las que falten.
 
 Con otro sufijo (`peli.parte2.srt`) no se incluye, porque puede ser de otro
 vídeo. Se admiten UTF-8, UTF-16 con BOM y Windows-1252; los originales no se
@@ -211,9 +214,9 @@ películas reales.
 
 ## Límites y problemas conocidos
 
-- De los subtítulos sueltos solo se incorporan los `.srt` y `.ass`, sin las
-  fuentes que haya en la carpeta. Los subtítulos ocultos (CEA-608) y el
-  teletexto se pierden.
+- De los subtítulos sueltos solo se incorporan los `.srt` y `.ass`. Las fuentes
+  de subcarpetas no se buscan. Los subtítulos ocultos (CEA-608) y el teletexto
+  se pierden.
 - Con varias pistas, el audio tarda proporcionalmente más.
 - Al reanudar se repite el segmento que estaba a medias.
 - Solo se desentrelaza si el vídeo está marcado como entrelazado.

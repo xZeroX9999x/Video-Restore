@@ -19,6 +19,7 @@ use crate::audio::AudioInfo;
 use crate::chunker::Chunk;
 use crate::encoder::Codec;
 use crate::filters::FrameRate;
+use crate::fonts;
 use crate::pipeline::Options;
 use crate::sidecar::Format;
 use crate::tools::{self, Cancelled};
@@ -68,6 +69,26 @@ fn parse_audio_name(name: &str) -> Option<usize> {
         .ok()?;
     // Solo los nombres exactos que genera el programa.
     (audio_name(position) == name).then_some(position)
+}
+
+/// Nombre de la copia de la fuente suelta número `index`.
+pub(crate) fn font_name(index: usize, extension: &str) -> String {
+    format!("fuente_{index:02}.{extension}")
+}
+
+/// Indica si `name` es una copia de una fuente suelta.
+fn is_font_name(name: &str) -> bool {
+    let Some((index, extension)) = name
+        .strip_prefix("fuente_")
+        .and_then(|rest| rest.split_once('.'))
+    else {
+        return false;
+    };
+    // Solo los nombres exactos que genera el programa.
+    fonts::EXTENSIONS.contains(&extension)
+        && index
+            .parse()
+            .is_ok_and(|index| font_name(index, extension) == name)
 }
 
 /// Nombre de la copia en UTF-8 del subtítulo suelto número `index`.
@@ -318,6 +339,7 @@ fn clean(dir: &Path, everything: bool) -> anyhow::Result<()> {
             .is_some_and(|index| index.parse::<usize>().is_ok());
         let leftover = partial
             || is_subtitle_name(name)
+            || is_font_name(name)
             || [
                 OLD_AUDIO,
                 AUDIO_PARTIAL,
@@ -822,6 +844,10 @@ pub(crate) mod tests {
             "subtitulo_1.ass",
             "subtitulo_00.ASS",
             "subtitulo_00.ssa",
+            "fuente_1.ttf",
+            "fuente_00.TTF",
+            "fuente_00.woff",
+            "fuente_mia.otf",
         ];
         let work = [
             "audio_00.m4a",
@@ -834,6 +860,9 @@ pub(crate) mod tests {
             "subtitulo_00.srt",
             "subtitulo_12.srt",
             "subtitulo_01.ass",
+            "fuente_00.ttf",
+            "fuente_01.otf",
+            "fuente_12.ttc",
             "parcial_1.mp4",
             AUDIO_PARTIAL,
             "progreso.txt",
