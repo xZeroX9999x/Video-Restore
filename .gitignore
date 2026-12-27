@@ -8,5 +8,8 @@ bin/*
 *.tmp
 /tmp/
 
+# Salida de scripts/prueba_e2e.sh
+/prueba_e2e/
+
 # Configuración local
 .claude/settings.local.json

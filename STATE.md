@@ -1,7 +1,7 @@
 # STATE.md — Seguimiento persistente de `vidrestore-rs`
 
-**Estado Global:** `FASE 6 - PENDIENTE`
-**Tarea Activa:** `T6.1` (`T4.2` espera la prueba en Windows)
+**Estado Global:** `FASE 6 - EN CURSO`
+**Tarea Activa:** `T3.3` (`T4.2` espera la prueba en Windows)
 
 ## Decisiones de Arquitectura
 
@@ -41,6 +41,8 @@
 - [x] `T3.1`: Implementar `src/ai.rs` (extracción de frames, ejecución de Real-ESRGAN y RIFE con borrado inmediato de temporales por segmento y fallback Lanczos).
 - [x] `T3.2`: Implementar `src/pipeline.rs` y `src/cli.rs` uniendo las 5 etapas, ensamblaje final `concat` + audio y reporte de progreso estructurado (porcentaje por chunk y ETA).
 
+- [ ] `T3.3` (añadida a petición del usuario, 2026-12-27): Reanudar trabajos interrumpidos. Carpeta de trabajo persistente con manifiesto y segmentos verificados (`src/resume.rs`), opción `--restart` y controles en la GUI.
+
 ### Fase 4 — Experiencia Windows (GUI + Portabilidad)
 - [x] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
 - [ ] `T4.2`: Crear script `restaurar_nuclear.bat` (drag & drop rápido sin GUI) y `scripts/setup_bins.ps1` para verificar o guiar la descarga de `ffmpeg`, `realesrgan-ncnn-vulkan` y `rife-ncnn-vulkan` en `./bin/`.
@@ -49,7 +51,7 @@
 - [x] `T5.1`: Validar compilación headless (`cargo check --no-default-features`), crear `scripts/build_android.sh` (compilación nativa en Termux y cruzada con `cargo-ndk` para `aarch64-linux-android`) y documentar rutas de ejecución en Android.
 
 ### Fase 6 — Validación Real End-to-End
-- [ ] `T6.1`: Crear test de integración y script que genere un video sintético degradado (240p con ruido y bloques fuertes vía FFmpeg), ejecute `vidrestore-rs` en modo `nuclear`, valide salida reproducible con audio y actualice `README.md`.
+- [x] `T6.1`: Crear test de integración y script que genere un video sintético degradado (240p con ruido y bloques fuertes vía FFmpeg), ejecute `vidrestore-rs` en modo `nuclear`, valide salida reproducible con audio y actualice `README.md`.
 
 ## Log de Sesiones / Bloqueos
 
@@ -103,3 +105,8 @@
 - `scripts/build_android.sh` (nativa y cruzada) y `docs/android.md`. Binario Android real compilado con el clang de Termux y probado en el teléfono: restaura videos en el almacenamiento compartido (Lanczos, CPU).
 - Corregido: sin `TMPDIR` el programa abortaba en Android (`tools::ensure_temp_dir`). Gates y 93 tests headless pasan.
 - Sin probar: el modo `--native` dentro de Termux y la vía `cargo-ndk`. Propuesta sin decidir: encoder `h264_mediacodec`.
+
+### 2026-12-27 — T6.1
+- `tests/e2e.rs`, `scripts/prueba_e2e.sh` y `README.md`. Video sintético de 240p con `nuclear` (sin IA): SSIM de 0,81 a 0,92, 200 fotogramas, audio a -16 LUFS y salida idéntica byte a byte al repetir.
+- Corregido `restaurar_nuclear.bat`: añade `bin\` al PATH, porque al arrastrar no se encontraban los binarios con el `.exe` en `target\release`.
+- Validado en una copia limpia del último commit, porque `T3.3` modificaba `src/` a la vez.

@@ -13,6 +13,8 @@ pause
 exit /b 1
 
 :found
+rem Al arrastrar, el directorio actual puede ser otro: se anade bin\ al PATH.
+set "PATH=%~dp0bin;%~dp0bin\realesrgan-ncnn-vulkan;%~dp0bin\rife-ncnn-vulkan;%PATH%"
 if "%~1"=="" goto usage
 set /a TOTAL=0
 set /a FAILED=0
