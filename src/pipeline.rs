@@ -1,8 +1,9 @@
 //! Orquestación de la restauración completa de un vídeo.
 //!
 //! Cada pista de audio se restaura entera y el vídeo por segmentos, que al final
-//! se unen sin recodificar, junto con los subtítulos de la entrada. No imprime nada: informa mediante [`Event`], de modo que
-//! sirve tanto a la línea de órdenes como a una interfaz gráfica.
+//! se unen sin recodificar, junto con los subtítulos de la entrada y los `.srt`
+//! sueltos que la acompañen. No imprime nada: informa mediante [`Event`], de modo
+//! que sirve tanto a la línea de órdenes como a una interfaz gráfica.
 //!
 //! Los segmentos terminados se guardan (ver [`crate::resume`]), de modo que
 //! repetir una restauración interrumpida continúa donde se quedó.
@@ -24,8 +25,9 @@ use crate::encoder::{self, Codec, Encoder};
 use crate::filters::{self, FrameRate, Preset, Upscale};
 pub use crate::resume::SavedJob;
 use crate::resume::{self, Details, Identity, Segment, WorkDir};
+use crate::sidecar::{self, Sidecar};
 use crate::tools::{self, Cancelled, Toolbox};
-use crate::tracks::{self, Container, Subtitle, SubtitlePlan, Tags};
+use crate::tracks::{self, Container, Source, Subtitle, Tags};
 
 /// Tiempo sin avance tras el que se da por colgada la codificación del audio.
 const AUDIO_STALL: Duration = Duration::from_secs(120);
@@ -331,15 +333,18 @@ fn restore(
     let (audio_infos, audio_warnings) =
         audio_tracks(AudioInfo::probe_all(&toolbox.ffprobe, &input)?)?;
     // Sin subtítulos la restauración sigue sirviendo.
-    let subtitles = match tracks::probe_subtitles(&toolbox.ffprobe, &input) {
-        Ok(found) => tracks::plan_subtitles(&found, container),
-        Err(error) => SubtitlePlan {
-            warnings: vec![format!(
-                "no se pudieron analizar los subtítulos y no se incluirán: {error:#}"
-            )],
-            ..SubtitlePlan::default()
-        },
-    };
+    let (mut found_subtitles, probe_warning) =
+        match tracks::probe_subtitles(&toolbox.ffprobe, &input) {
+            Ok(found) => (found, None),
+            Err(error) => {
+                let warning = format!(
+                    "no se pudieron analizar los subtítulos de la entrada y no se incluirán: \
+                     {error:#}"
+                );
+                (Vec::new(), Some(warning))
+            }
+        };
+    let (sidecars, sidecar_warnings) = sidecar::find(&input);
     let size = filters::output_size(info.width, info.height, options.upscale)?;
     let chunks = chunker::plan(&info, options.chunk_seconds)?;
     check(cancel)?;
@@ -364,7 +369,11 @@ fn restore(
         interpolation: ai.rife.is_some(),
     });
     // Antes de las horas de trabajo, para poder cancelar y cambiar la salida.
-    for warning in subtitles.warnings.iter().chain(&audio_warnings) {
+    for warning in probe_warning
+        .iter()
+        .chain(&sidecar_warnings)
+        .chain(&audio_warnings)
+    {
         reporter.warn(warning.as_str());
     }
 
@@ -414,6 +423,19 @@ fn restore(
             chunks: chunks.len(),
         });
     }
+
+    // Después de `verify_segments`, que borra las copias anteriores.
+    add_sidecars(
+        &sidecars,
+        work_dir.path(),
+        &mut found_subtitles,
+        &mut reporter,
+    );
+    let subtitles = tracks::plan_subtitles(&found_subtitles, container);
+    for warning in &subtitles.warnings {
+        reporter.warn(warning.as_str());
+    }
+    check(cancel)?;
 
     if audio_infos.is_empty() {
         reporter.warn("la entrada no tiene audio; la salida tampoco lo tendrá");
@@ -500,6 +522,31 @@ fn restore(
     Ok(output)
 }
 
+/// Copia en `dir` los `.srt` sueltos utilizables y los añade a `subtitles`.
+fn add_sidecars(
+    sidecars: &[Sidecar],
+    dir: &Path,
+    subtitles: &mut Vec<Subtitle>,
+    reporter: &mut Reporter<'_>,
+) {
+    for (index, sidecar) in sidecars.iter().enumerate() {
+        match sidecar::prepare(sidecar, dir, index) {
+            Ok(assumed) => {
+                let name = sidecar.name();
+                if assumed {
+                    reporter.warn(format!("{name} no está en UTF-8; se lee como Windows-1252"));
+                }
+                subtitles.push(Subtitle {
+                    source: Source::File { index, name },
+                    codec: "subrip".to_string(),
+                    tags: sidecar.tags.clone(),
+                });
+            }
+            Err(error) => reporter.warn(format!("se omite un subtítulo: {error:#}")),
+        }
+    }
+}
+
 /// Separa las pistas de audio utilizables de los avisos de las que no lo son.
 ///
 /// # Errores
@@ -539,7 +586,7 @@ struct Tracks<'a> {
     container: Container,
     /// Audios restaurados, con los metadatos de su pista original.
     audio: &'a [(PathBuf, Tags)],
-    /// Subtítulos de la entrada, con su códec de salida.
+    /// Subtítulos incluidos, con su códec de salida.
     subtitles: &'a [(Subtitle, &'static str)],
     /// Copiar los adjuntos de la entrada.
     attachments: bool,
@@ -812,14 +859,33 @@ impl Work<'_> {
         for (path, _) in tracks.audio {
             command.arg("-i").arg(path);
         }
-        // La entrada original aporta los subtítulos, metadatos y capítulos.
+        let mut files = 0;
+        for (subtitle, _) in tracks.subtitles {
+            if let Source::File { index, .. } = &subtitle.source {
+                // `-seek_timestamp 1` conserva sus tiempos: sin él, `ffmpeg`
+                // puede restarles el instante del primer texto.
+                command
+                    .args(["-seek_timestamp", "1", "-f", "srt", "-i"])
+                    .arg(self.dir.join(resume::subtitle_name(*index)));
+                files += 1;
+            }
+        }
+        // La entrada original aporta sus subtítulos, metadatos y capítulos.
         command.arg("-i").arg(self.input).args(["-map", "0:v:0"]);
         for input in 1..=tracks.audio.len() {
             command.args(["-map", &format!("{input}:a:0")]);
         }
-        let original = (tracks.audio.len() + 1).to_string();
+        let original = (tracks.audio.len() + files + 1).to_string();
+        let mut file_input = tracks.audio.len();
         for (subtitle, _) in tracks.subtitles {
-            command.args(["-map", &format!("{original}:s:{}", subtitle.position)]);
+            let map = match subtitle.source {
+                Source::Embedded(position) => format!("{original}:s:{position}"),
+                Source::File { .. } => {
+                    file_input += 1;
+                    format!("{file_input}:s:0")
+                }
+            };
+            command.args(["-map", &map]);
         }
         if tracks.attachments {
             command.args(["-map", &format!("{original}:t?")]);
@@ -1744,8 +1810,8 @@ mod tests {
                 .collect()
         }
 
-        /// Segundo en que empieza el primer texto del subtítulo `s:position`.
-        fn first_subtitle(toolbox: &Toolbox, file: &Path, position: usize) -> f64 {
+        /// El subtítulo `s:position` de `file`, convertido a SRT.
+        fn subtitle_text(toolbox: &Toolbox, file: &Path, position: usize) -> String {
             let output = tools::command(&toolbox.ffmpeg)
                 .args(["-v", "error", "-nostdin", "-i"])
                 .arg(file)
@@ -1753,7 +1819,12 @@ mod tests {
                 .output()
                 .expect("ejecutar ffmpeg");
             assert!(output.status.success());
-            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            String::from_utf8(output.stdout).expect("UTF-8")
+        }
+
+        /// Segundo en que empieza el primer texto del subtítulo `s:position`.
+        fn first_subtitle(toolbox: &Toolbox, file: &Path, position: usize) -> f64 {
+            let text = subtitle_text(toolbox, file, position);
             let start = text
                 .lines()
                 .find_map(|line| line.split_once(" --> "))
@@ -1863,6 +1934,108 @@ mod tests {
                 let start = first_subtitle(&toolbox, &output, position);
                 assert!((start - 1.0).abs() < 0.1, "{start}");
             }
+        }
+
+        /// Genera `entrada.mkv`, con un subtítulo incrustado, y varios `.srt`
+        /// sueltos: dos utilizables y dos que no lo son.
+        fn with_sidecars(toolbox: &Toolbox, dir: &Path) -> PathBuf {
+            let cue = "1\n00:00:01,000 --> 00:00:02,000\nhola\n";
+            fs::write(dir.join("fuente.srt"), cue).expect("escribir");
+            let args = "-f lavfi -t 7 -i testsrc2=s=64x48:r=25 \
+                        -f lavfi -t 7 -i sine=f=440:r=44100 -i fuente.srt \
+                        -map 0:v -map 1:a -map 2:s -c:v ffv1 -c:a pcm_s16le -c:s srt \
+                        -metadata:s:s:0 language=eng -disposition:s:0 0 entrada.mkv";
+            let args: Vec<&str> = args.split_whitespace().collect();
+            ffmpeg(toolbox, dir, &args);
+            let forced: &[u8] = b"1\r\n00:00:01,000 --> 00:00:02,000\r\n\
+                \xBFQu\xE9 tal, se\xF1or?\r\n\r\n\
+                2\r\n00:00:05,500 --> 00:00:06,500\r\n\
+                \xBFQu\xE9 tal, se\xF1or?\r\n";
+            fs::write(dir.join("entrada.es.forced.srt"), forced).expect("escribir");
+            fs::write(dir.join("entrada.srt"), cue).expect("escribir");
+            fs::write(dir.join("entrada.roto.srt"), cue).expect("escribir");
+            fs::write(dir.join("entrada.en.srt"), "sin tiempos\n").expect("escribir");
+            dir.join("entrada.mkv")
+        }
+
+        fn contents(dir: &Path) -> Vec<(OsString, Vec<u8>)> {
+            entries(dir)
+                .into_iter()
+                .map(|name| {
+                    let bytes = fs::read(dir.join(&name)).expect("leer");
+                    (name, bytes)
+                })
+                .collect()
+        }
+
+        #[test]
+        #[ignore = "requiere ffmpeg en el PATH"]
+        fn incluye_los_srt_sueltos() {
+            let toolbox = toolbox();
+            for (container, codec) in [(Container::Mp4, "mov_text"), (Container::Mkv, "subrip")] {
+                let tmp = tempfile::tempdir().expect("directorio temporal");
+                let input = with_sidecars(&toolbox, tmp.path());
+                let before = contents(tmp.path());
+                let options = Options {
+                    container,
+                    ..options(&input)
+                };
+
+                let (output, warnings) = restore_ok(&toolbox, &options);
+
+                let subtitles = streams(&toolbox, &output, "s");
+                assert_eq!(codecs(&subtitles), [codec; 3]);
+                assert_eq!(languages(&subtitles), [Some("eng"), Some("spa"), None]);
+                assert!(subtitles[1].1.flags.contains(&"forced"), "{subtitles:?}");
+                assert!(!subtitles[2].1.flags.contains(&"forced"), "{subtitles:?}");
+                let text = subtitle_text(&toolbox, &output, 1);
+                assert_eq!(text.matches("¿Qué tal, señor?").count(), 2, "{text}");
+                assert!(text.contains("00:00:05,"), "{text}");
+                for position in 0..3 {
+                    let start = first_subtitle(&toolbox, &output, position);
+                    assert!((start - 1.0).abs() < 0.1, "{position}: {start}");
+                }
+                for expected in ["Windows-1252", "entrada.roto.srt", "entrada.en.srt"] {
+                    assert!(
+                        warnings.iter().any(|warning| warning.contains(expected)),
+                        "{expected}: {warnings:?}"
+                    );
+                }
+                // Los originales no cambian y solo se añade la salida.
+                let mut after = contents(tmp.path());
+                after.retain(|(name, _)| Some(name.as_os_str()) != output.file_name());
+                assert_eq!(after, before);
+                assert_eq!(entries(tmp.path()).len(), before.len() + 1);
+            }
+        }
+
+        #[test]
+        #[ignore = "requiere ffmpeg en el PATH"]
+        fn un_srt_anadido_se_incluye_al_reanudar() {
+            let toolbox = toolbox();
+            let tmp = tempfile::tempdir().expect("directorio temporal");
+            let input = silent_video(&toolbox, tmp.path(), "7", "null");
+            let options = options(&input);
+            interrupt(&toolbox, &options, 3);
+            let folder = work_folder(tmp.path());
+            let files =
+                ["segmento_00000_50.mp4", "segmento_00001_50.mp4"].map(|name| folder.join(name));
+            let before = dates(&files);
+            fs::write(
+                tmp.path().join("mudo.es.srt"),
+                "1\n00:00:01,000 --> 00:00:02,000\nhola\n",
+            )
+            .expect("escribir");
+
+            let (output, seen) = watch(&toolbox, &options, &files);
+
+            assert_eq!(seen.resumed, Some((2, 4)));
+            assert_eq!(seen.dates, before);
+            let subtitles = streams(&toolbox, &output, "s");
+            assert_eq!(languages(&subtitles), [Some("spa")]);
+            let start = first_subtitle(&toolbox, &output, 0);
+            assert!((start - 1.0).abs() < 0.1, "{start}");
+            assert!(!folder.exists());
         }
 
         #[test]

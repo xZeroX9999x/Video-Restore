@@ -13,6 +13,7 @@ pub mod filters;
 pub mod gui;
 pub mod pipeline;
 pub mod resume;
+pub mod sidecar;
 pub mod tools;
 pub mod tracks;
 

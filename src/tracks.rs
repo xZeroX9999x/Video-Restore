@@ -95,11 +95,25 @@ impl Container {
     }
 }
 
-/// Pista de subtítulos de la entrada.
+/// De dónde sale una pista de subtítulos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// `N` de `s:N` en la entrada.
+    Embedded(usize),
+    /// Archivo `.srt` suelto.
+    File {
+        /// Número de su copia en la carpeta de trabajo.
+        index: usize,
+        /// Nombre del original.
+        name: String,
+    },
+}
+
+/// Pista de subtítulos que se puede incluir en la salida.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subtitle {
-    /// `N` de `s:N` en la entrada.
-    pub position: usize,
+    /// Origen.
+    pub source: Source,
     /// Nombre del códec según `ffprobe`.
     pub codec: String,
     /// Metadatos.
@@ -109,7 +123,10 @@ pub struct Subtitle {
 impl Subtitle {
     /// Descripción para los avisos.
     fn label(&self) -> String {
-        let number = self.position + 1;
+        let number = match &self.source {
+            Source::Embedded(position) => position + 1,
+            Source::File { name, .. } => return name.clone(),
+        };
         match &self.tags.language {
             Some(language) => format!("pista {number} ({language}, {})", self.codec),
             None => format!("pista {number} ({})", self.codec),
@@ -130,7 +147,7 @@ pub fn probe_subtitles(ffprobe: &Path, input: &Path) -> anyhow::Result<Vec<Subti
         .iter()
         .enumerate()
         .map(|(position, entries)| Subtitle {
-            position,
+            source: Source::Embedded(position),
             codec: entries
                 .get("stream.codec_name")
                 .map_or_else(|| "unknown".to_string(), Clone::clone),
@@ -231,7 +248,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(position, codec)| Subtitle {
-                position,
+                source: Source::Embedded(position),
                 codec: codec.to_string(),
                 tags: Tags::default(),
             })
@@ -241,8 +258,25 @@ mod tests {
     fn kept(plan: &SubtitlePlan) -> Vec<(usize, &'static str)> {
         plan.kept
             .iter()
-            .map(|(subtitle, codec)| (subtitle.position, *codec))
+            .map(|(subtitle, codec)| match subtitle.source {
+                Source::Embedded(position) => (position, *codec),
+                Source::File { index, .. } => (index, *codec),
+            })
             .collect()
+    }
+
+    #[test]
+    fn los_sueltos_se_nombran_por_su_archivo() {
+        let subtitle = Subtitle {
+            source: Source::File {
+                index: 0,
+                name: "peli.es.srt".to_string(),
+            },
+            codec: "subrip".to_string(),
+            tags: Tags::default(),
+        };
+
+        assert_eq!(subtitle.label(), "peli.es.srt");
     }
 
     #[test]

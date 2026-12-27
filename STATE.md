@@ -14,6 +14,7 @@
 - `encoder.rs`: detección de encoders GPU, con fallback CPU.
 - `pipeline.rs`: orquestación de etapas, ensamblaje final y progreso.
 - `tracks.rs`: etiquetas de las pistas y plan de subtítulos según el contenedor.
+- `sidecar.rs`: búsqueda de `.srt` sueltos y conversión a UTF-8.
 - `gui.rs`: interfaz `eframe`/`egui`, solo con la feature `gui`.
 
 ## Entorno de Desarrollo
@@ -45,6 +46,7 @@
 - [x] `T3.3` (añadida a petición del usuario, 2026-12-27): Reanudar trabajos interrumpidos. Carpeta de trabajo persistente con manifiesto y segmentos verificados (`src/resume.rs`), opción `--restart` y controles en la GUI.
 
 - [x] `T3.4` (añadida a petición del usuario, 2026-12-27): Conservar todas las pistas de audio (restauradas una a una) y los subtítulos (`src/tracks.rs`), con idioma, título y marcas. Formato MP4/MKV elegible en la ventana.
+- [x] `T3.5` (añadida a petición del usuario, 2026-12-27): Incorporar los `.srt` sueltos junto al vídeo (`src/sidecar.rs`), con idioma y marcas según el nombre y conversión a UTF-8.
 
 ### Fase 4 — Experiencia Windows (GUI + Portabilidad)
 - [x] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
@@ -123,3 +125,8 @@
 - `src/tracks.rs`, `audio_NN.m4a` por pista y selector «Formato» (`Options.container`). El contenedor no forma parte de la identidad del trabajo: se puede reanudar cambiando de MP4 a MKV.
 - Gates, clippy y 126 tests pasan (con ffmpeg real). Comprobado a mano desde la CLI: capítulos, adjuntos, pista de subtítulos vacía, textos espaciados, TS con dos audios y PGS sintético.
 - Sin probar: el selector en Windows y subtítulos de DVD/DVB reales. Un trabajo guardado con la versión anterior conserva los segmentos y rehace el audio.
+
+### 2026-12-27 — T3.5
+- `src/sidecar.rs`: `<vídeo>.srt` y `<vídeo>.<idioma|marca>.srt`; copia en UTF-8 (`subtitulo_NN.srt`) en la carpeta de trabajo. No forman parte de la identidad del trabajo: se pueden añadir antes de reanudar.
+- Los `.srt` se leen con `-seek_timestamp 1` para que `ffmpeg` no reste el instante del primer texto. Gates, clippy (también Windows) y 133 tests pasan, con ffmpeg real.
+- Límites: solo `.srt`; un sufijo no reconocido se ignora con aviso; lo que no es UTF-8 ni UTF-16 con BOM se lee como Windows-1252. Sin probar en Windows.

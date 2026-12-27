@@ -69,6 +69,20 @@ fn parse_audio_name(name: &str) -> Option<usize> {
     (audio_name(position) == name).then_some(position)
 }
 
+/// Nombre de la copia en UTF-8 del `.srt` suelto número `index`.
+pub(crate) fn subtitle_name(index: usize) -> String {
+    format!("subtitulo_{index:02}.srt")
+}
+
+/// Indica si `name` es una copia de un `.srt` suelto.
+fn is_subtitle_name(name: &str) -> bool {
+    name.strip_prefix("subtitulo_")
+        .and_then(|rest| rest.strip_suffix(".srt"))
+        .and_then(|index| index.parse().ok())
+        // Solo los nombres exactos que genera el programa.
+        .is_some_and(|index| subtitle_name(index) == name)
+}
+
 /// Hash FNV-1a de 64 bits, estable entre versiones de Rust.
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
@@ -295,6 +309,7 @@ fn clean(dir: &Path, everything: bool) -> anyhow::Result<()> {
             .and_then(|rest| rest.strip_suffix(".mp4"))
             .is_some_and(|index| index.parse::<usize>().is_ok());
         let leftover = partial
+            || is_subtitle_name(name)
             || [
                 OLD_AUDIO,
                 AUDIO_PARTIAL,
@@ -794,6 +809,8 @@ pub(crate) mod tests {
             "segmento_1.mp4",
             "audio_1.m4a",
             "audio_mio.m4a",
+            "subtitulo_1.srt",
+            "subtitulo_mio.srt",
         ];
         let work = [
             "audio_00.m4a",
@@ -803,6 +820,8 @@ pub(crate) mod tests {
         ];
         let leftovers = [
             "audio.m4a",
+            "subtitulo_00.srt",
+            "subtitulo_12.srt",
             "parcial_1.mp4",
             AUDIO_PARTIAL,
             "progreso.txt",
