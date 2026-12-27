@@ -1,0 +1,42 @@
+name: Informar de un error
+description: Algo falla o el resultado no es el esperado
+labels: [bug]
+body:
+  - type: textarea
+    id: que-pasa
+    attributes:
+      label: Qué ocurre
+      description: Qué esperabas y qué ha pasado.
+    validations:
+      required: true
+  - type: textarea
+    id: orden
+    attributes:
+      label: Orden u opciones usadas
+      placeholder: vidrestore-rs clip.avi --preset balanced --no-ai
+    validations:
+      required: true
+  - type: textarea
+    id: mensaje
+    attributes:
+      label: Mensaje completo
+      description: Copia el texto tal como aparece.
+      render: text
+  - type: dropdown
+    id: sistema
+    attributes:
+      label: Sistema
+      options: [Windows, Android (Termux), Linux, Otro]
+    validations:
+      required: true
+  - type: input
+    id: equipo
+    attributes:
+      label: GPU y versión de FFmpeg
+      placeholder: "RTX 3060, ffmpeg 8.0"
+  - type: textarea
+    id: video
+    attributes:
+      label: Datos del vídeo
+      description: Formato, resolución y duración. La salida de `ffprobe archivo` sirve.
+      render: text
