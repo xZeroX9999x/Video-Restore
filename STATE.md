@@ -1,7 +1,7 @@
 # STATE.md — Seguimiento persistente de `vidrestore-rs`
 
 **Estado Global:** `FASE 1 - EN CURSO`
-**Tarea Activa:** `T1.1`
+**Tarea Activa:** `T1.2`
 
 ## Decisiones de Arquitectura
 
@@ -30,7 +30,7 @@
 - [x] `T0.1`: Inicializar crate Cargo `vidrestore-rs` con feature flags (`default = ["gui"]`, núcleo sin GUI para Android), dependencias (`anyhow`, `clap`, `tempfile`, `eframe` opcional), carpeta `bin/` y `.gitignore`.
 
 ### Fase 1 — Detección de Motores y GPU
-- [ ] `T1.1`: Implementar `src/tools.rs` para detectar binarios portables (`./bin/` primero, luego `PATH`, con `.exe` automático en Windows) para `ffmpeg`, `ffprobe`, `realesrgan-ncnn-vulkan` y `rife-ncnn-vulkan`.
+- [x] `T1.1`: Implementar `src/tools.rs` para detectar binarios portables (`./bin/` primero, luego `PATH`, con `.exe` automático en Windows) para `ffmpeg`, `ffprobe`, `realesrgan-ncnn-vulkan` y `rife-ncnn-vulkan`.
 - [ ] `T1.2`: Implementar `src/encoder.rs` para detectar encoders por hardware disponibles (`h264_nvenc`, `hevc_nvenc`, `h264_amf`, `hevc_amf`, `h264_qsv`, `hevc_qsv`) con fallback seguro a `libx264`/`libx265`.
 
 ### Fase 2 — Filtros Agresivos, Audio y Segmentación
@@ -59,3 +59,8 @@
 - Crate creado con feature `gui` opcional; ambos gates pasan y el núcleo headless no arrastra dependencias gráficas.
 - Resuelto: faltaban CA para cargo y un linker glibc (ver Entorno de Desarrollo).
 - Aviso esperado: `cargo::unused_dependencies` en `tempfile` (hasta T3.1) y `eframe` (hasta T4.1).
+
+### 2026-12-27 — T1.1
+- `src/tools.rs`: `Toolbox::detect()` busca en `bin/` junto al ejecutable, `./bin` y `PATH`; admite `bin/<herramienta>/` para los paquetes ncnn con modelos.
+- Gates, clippy y 8 tests pasan; también `cargo check --no-default-features --target x86_64-pc-windows-gnu`. Detección real de ffmpeg/ffprobe comprobada.
+- Real-ESRGAN y RIFE no están instalados en este equipo: su detección solo está cubierta por tests.
