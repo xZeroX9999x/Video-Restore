@@ -127,9 +127,9 @@ El programa avisa de lo que se pierde. Para salida MKV, elige el formato en la
 ventana o usa `-o nombre.mkv`. Si una pista de audio adicional o los subtítulos
 no se pueden procesar, se omiten con un aviso.
 
-### Subtítulos `.srt` sueltos
+### Subtítulos `.srt` y `.ass` sueltos
 
-También se incorporan los `.srt` que estén en la misma carpeta y se llamen como
+También se incorporan los `.srt` y `.ass` que estén en la misma carpeta y se llamen como
 el vídeo. Para `peli.avi`:
 
 | Archivo | Resultado |
@@ -139,6 +139,8 @@ el vídeo. Para `peli.avi`:
 | `peli.pt-BR.srt` | Portugués, con título «pt-BR» |
 | `peli.es.forced.srt` | Español, forzados |
 | `peli.en.sdh.srt` | Inglés, para sordos |
+
+Con `.ass` los nombres son iguales; sus estilos solo se conservan en MKV.
 
 Con otro sufijo (`peli.parte2.srt`) no se incluye, porque puede ser de otro
 vídeo. Se admiten UTF-8, UTF-16 con BOM y Windows-1252; los originales no se
@@ -209,8 +211,9 @@ películas reales.
 
 ## Límites y problemas conocidos
 
-- De los subtítulos sueltos solo se incorporan los `.srt`. Los subtítulos
-  ocultos (CEA-608) y el teletexto se pierden.
+- De los subtítulos sueltos solo se incorporan los `.srt` y `.ass`, sin las
+  fuentes que haya en la carpeta. Los subtítulos ocultos (CEA-608) y el
+  teletexto se pierden.
 - Con varias pistas, el audio tarda proporcionalmente más.
 - Al reanudar se repite el segmento que estaba a medias.
 - Solo se desentrelaza si el vídeo está marcado como entrelazado.

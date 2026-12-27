@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::sidecar::Format;
 use crate::tools;
 
 /// Fragmento de `-show_entries` con los metadatos que lee [`Tags`].
@@ -100,10 +101,12 @@ impl Container {
 pub enum Source {
     /// `N` de `s:N` en la entrada.
     Embedded(usize),
-    /// Archivo `.srt` suelto.
+    /// Archivo suelto.
     File {
         /// Número de su copia en la carpeta de trabajo.
         index: usize,
+        /// Formato del archivo.
+        format: Format,
         /// Nombre del original.
         name: String,
     },
@@ -270,6 +273,7 @@ mod tests {
         let subtitle = Subtitle {
             source: Source::File {
                 index: 0,
+                format: Format::Srt,
                 name: "peli.es.srt".to_string(),
             },
             codec: "subrip".to_string(),

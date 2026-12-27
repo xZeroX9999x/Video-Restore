@@ -20,6 +20,7 @@ use crate::chunker::Chunk;
 use crate::encoder::Codec;
 use crate::filters::FrameRate;
 use crate::pipeline::Options;
+use crate::sidecar::Format;
 use crate::tools::{self, Cancelled};
 
 /// Versión del formato de la carpeta. Hay que subirla si cambian los filtros o
@@ -69,18 +70,25 @@ fn parse_audio_name(name: &str) -> Option<usize> {
     (audio_name(position) == name).then_some(position)
 }
 
-/// Nombre de la copia en UTF-8 del `.srt` suelto número `index`.
-pub(crate) fn subtitle_name(index: usize) -> String {
-    format!("subtitulo_{index:02}.srt")
+/// Nombre de la copia en UTF-8 del subtítulo suelto número `index`.
+pub(crate) fn subtitle_name(index: usize, format: Format) -> String {
+    format!("subtitulo_{index:02}.{}", format.extension())
 }
 
-/// Indica si `name` es una copia de un `.srt` suelto.
+/// Indica si `name` es una copia de un subtítulo suelto.
 fn is_subtitle_name(name: &str) -> bool {
-    name.strip_prefix("subtitulo_")
-        .and_then(|rest| rest.strip_suffix(".srt"))
-        .and_then(|index| index.parse().ok())
-        // Solo los nombres exactos que genera el programa.
-        .is_some_and(|index| subtitle_name(index) == name)
+    let Some((index, extension)) = name
+        .strip_prefix("subtitulo_")
+        .and_then(|rest| rest.split_once('.'))
+    else {
+        return false;
+    };
+    // Solo los nombres exactos que genera el programa.
+    index
+        .parse()
+        .ok()
+        .zip(Format::from_extension(extension))
+        .is_some_and(|(index, format)| subtitle_name(index, format) == name)
 }
 
 /// Hash FNV-1a de 64 bits, estable entre versiones de Rust.
@@ -811,6 +819,9 @@ pub(crate) mod tests {
             "audio_mio.m4a",
             "subtitulo_1.srt",
             "subtitulo_mio.srt",
+            "subtitulo_1.ass",
+            "subtitulo_00.ASS",
+            "subtitulo_00.ssa",
         ];
         let work = [
             "audio_00.m4a",
@@ -822,6 +833,7 @@ pub(crate) mod tests {
             "audio.m4a",
             "subtitulo_00.srt",
             "subtitulo_12.srt",
+            "subtitulo_01.ass",
             "parcial_1.mp4",
             AUDIO_PARTIAL,
             "progreso.txt",
