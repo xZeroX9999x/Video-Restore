@@ -1,9 +1,9 @@
 //! Carpeta de trabajo persistente, para reanudar restauraciones interrumpidas.
 //!
 //! La carpeta `.vidrestore-<hash>` depende de la entrada y de las opciones que
-//! afectan al resultado. Contiene un manifiesto, el audio y los segmentos ya
-//! terminados, cuyo nombre incluye el número de fotogramas y si fue el final
-//! del vídeo. Todo se escribe en un archivo parcial y se renombra al terminar.
+//! afectan al resultado. Contiene un manifiesto, las pistas de audio
+//! (`audio_NN.m4a`) y los segmentos ya terminados, cuyo nombre incluye el número
+//! de fotogramas y si fue el final del vídeo. Todo se escribe en un archivo parcial y se renombra al terminar.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -30,8 +30,8 @@ const MANIFEST: &str = "trabajo.txt";
 const MANIFEST_PARTIAL: &str = "trabajo.tmp";
 const LOCK: &str = "trabajo.lock";
 
-/// Audio restaurado.
-pub(crate) const AUDIO: &str = "audio.m4a";
+/// Audio que guardaban versiones anteriores, con una sola pista.
+const OLD_AUDIO: &str = "audio.m4a";
 
 /// Audio a medio restaurar.
 pub(crate) const AUDIO_PARTIAL: &str = "parcial_audio.m4a";
@@ -51,6 +51,22 @@ pub struct SavedJob {
 /// Nombre del segmento `index` a medio codificar.
 pub(crate) fn partial_name(index: usize) -> String {
     format!("parcial_{index}.mp4")
+}
+
+/// Nombre del audio restaurado de la pista `a:position`.
+pub(crate) fn audio_name(position: usize) -> String {
+    format!("audio_{position:02}.m4a")
+}
+
+/// Pista a la que corresponde `name`, si es un audio restaurado.
+fn parse_audio_name(name: &str) -> Option<usize> {
+    let position = name
+        .strip_prefix("audio_")?
+        .strip_suffix(".m4a")?
+        .parse()
+        .ok()?;
+    // Solo los nombres exactos que genera el programa.
+    (audio_name(position) == name).then_some(position)
 }
 
 /// Hash FNV-1a de 64 bits, estable entre versiones de Rust.
@@ -280,6 +296,7 @@ fn clean(dir: &Path, everything: bool) -> anyhow::Result<()> {
             .is_some_and(|index| index.parse::<usize>().is_ok());
         let leftover = partial
             || [
+                OLD_AUDIO,
                 AUDIO_PARTIAL,
                 MANIFEST_PARTIAL,
                 "progreso.txt",
@@ -288,7 +305,8 @@ fn clean(dir: &Path, everything: bool) -> anyhow::Result<()> {
                 "lista.txt",
             ]
             .contains(&name);
-        let work = name == MANIFEST || name == AUDIO || Segment::parse(name).is_some();
+        let work =
+            name == MANIFEST || parse_audio_name(name).is_some() || Segment::parse(name).is_some();
         if leftover || (everything && work) {
             remove_file(&path)?;
         }
@@ -511,13 +529,14 @@ impl WorkDir {
         Ok(good)
     }
 
-    /// Audio ya restaurado, si lo hay y se puede leer.
+    /// Audio ya restaurado de la pista `a:position`, si lo hay y se puede leer.
     pub(crate) fn saved_audio(
         &self,
         ffprobe: &Path,
+        position: usize,
         cancel: &AtomicBool,
     ) -> anyhow::Result<Option<PathBuf>> {
-        let path = self.path.join(AUDIO);
+        let path = self.path.join(audio_name(position));
         if !path.is_file() {
             return Ok(None);
         }
@@ -586,6 +605,7 @@ pub(crate) fn discard(parent: &Path, identity: &Identity) -> anyhow::Result<()> 
 pub(crate) mod tests {
     use super::*;
     use crate::filters::{Preset, Upscale};
+    use crate::tracks::Container;
 
     fn touch(path: &Path) {
         fs::write(path, b"x").expect("crear archivo");
@@ -662,6 +682,8 @@ pub(crate) mod tests {
 
         let same = Options {
             output: Some("otra.mkv".into()),
+            // Los segmentos sirven igual para MP4 que para MKV.
+            container: Container::Mkv,
             restart: true,
             ..base.clone()
         };
@@ -740,6 +762,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn nombres_de_audio() {
+        for (position, name) in [
+            (0, "audio_00.m4a"),
+            (7, "audio_07.m4a"),
+            (123, "audio_123.m4a"),
+        ] {
+            assert_eq!(audio_name(position), name);
+            assert_eq!(parse_audio_name(name), Some(position));
+        }
+        for name in [
+            "audio.m4a",
+            "audio_1.m4a",
+            "audio_001.m4a",
+            "audio_+1.m4a",
+            "audio_00.mp4",
+            "parcial_audio.m4a",
+        ] {
+            assert_eq!(parse_audio_name(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn la_limpieza_respeta_los_archivos_ajenos() {
         let tmp = tempfile::tempdir().expect("directorio temporal");
         let dir = tmp.path();
@@ -748,9 +792,17 @@ pub(crate) mod tests {
             "parcial_mio.mp4",
             "salida.avi",
             "segmento_1.mp4",
+            "audio_1.m4a",
+            "audio_mio.m4a",
         ];
-        let work = ["audio.m4a", "segmento_00000_50.mp4", MANIFEST];
+        let work = [
+            "audio_00.m4a",
+            "audio_01.m4a",
+            "segmento_00000_50.mp4",
+            MANIFEST,
+        ];
         let leftovers = [
+            "audio.m4a",
             "parcial_1.mp4",
             AUDIO_PARTIAL,
             "progreso.txt",

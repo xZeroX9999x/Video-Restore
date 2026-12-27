@@ -1,7 +1,7 @@
 //! Orquestación de la restauración completa de un vídeo.
 //!
-//! El audio se restaura entero y el vídeo por segmentos, que al final se unen
-//! sin recodificar. No imprime nada: informa mediante [`Event`], de modo que
+//! Cada pista de audio se restaura entera y el vídeo por segmentos, que al final
+//! se unen sin recodificar, junto con los subtítulos de la entrada. No imprime nada: informa mediante [`Event`], de modo que
 //! sirve tanto a la línea de órdenes como a una interfaz gráfica.
 //!
 //! Los segmentos terminados se guardan (ver [`crate::resume`]), de modo que
@@ -25,6 +25,7 @@ use crate::filters::{self, FrameRate, Preset, Upscale};
 pub use crate::resume::SavedJob;
 use crate::resume::{self, Details, Identity, Segment, WorkDir};
 use crate::tools::{self, Cancelled, Toolbox};
+use crate::tracks::{self, Container, Subtitle, SubtitlePlan, Tags};
 
 /// Tiempo sin avance tras el que se da por colgada la codificación del audio.
 const AUDIO_STALL: Duration = Duration::from_secs(120);
@@ -49,8 +50,11 @@ const VERIFY_NOTICE: Duration = Duration::from_secs(1);
 pub struct Options {
     /// Vídeo que restaurar.
     pub input: PathBuf,
-    /// Archivo de salida; si falta, `<nombre>_restaurado.mp4` junto al original.
+    /// Archivo de salida, cuya extensión decide el formato; si falta,
+    /// `<nombre>_restaurado` junto al original, con la de [`Options::container`].
     pub output: Option<PathBuf>,
+    /// Formato de la salida cuando `output` es `None`.
+    pub container: Container,
     /// Intensidad.
     pub preset: Preset,
     /// Escala de salida.
@@ -75,6 +79,7 @@ impl Options {
         Self {
             input: input.into(),
             output: None,
+            container: Container::Mp4,
             preset: Preset::Aggressive,
             upscale: Upscale::X2,
             double_fps: false,
@@ -311,11 +316,11 @@ fn restore(
 ) -> anyhow::Result<PathBuf> {
     check(cancel)?;
     let input = validate_input(&options.input)?;
-    let output = resolve_output(&input, options.output.as_deref())?;
-    let extension = if has_extension(&output, "mkv") {
-        "mkv"
+    let output = resolve_output(&input, options.output.as_deref(), options.container)?;
+    let container = if has_extension(&output, "mkv") {
+        Container::Mkv
     } else {
-        "mp4"
+        Container::Mp4
     };
 
     let mut reporter = Reporter::new(on_event);
@@ -323,7 +328,18 @@ fn restore(
     // Antes de procesar nada: describe la entrada tal como estaba al empezar.
     let identity = Identity::new(&input, options)?;
     let info = VideoInfo::probe(&toolbox.ffprobe, &input)?;
-    let audio_info = AudioInfo::probe(&toolbox.ffprobe, &input)?;
+    let (audio_infos, audio_warnings) =
+        audio_tracks(AudioInfo::probe_all(&toolbox.ffprobe, &input)?)?;
+    // Sin subtítulos la restauración sigue sirviendo.
+    let subtitles = match tracks::probe_subtitles(&toolbox.ffprobe, &input) {
+        Ok(found) => tracks::plan_subtitles(&found, container),
+        Err(error) => SubtitlePlan {
+            warnings: vec![format!(
+                "no se pudieron analizar los subtítulos y no se incluirán: {error:#}"
+            )],
+            ..SubtitlePlan::default()
+        },
+    };
     let size = filters::output_size(info.width, info.height, options.upscale)?;
     let chunks = chunker::plan(&info, options.chunk_seconds)?;
     check(cancel)?;
@@ -347,6 +363,10 @@ fn restore(
         sr_model: ai.sr.as_ref().map(SuperResolution::model),
         interpolation: ai.rife.is_some(),
     });
+    // Antes de las horas de trabajo, para poder cancelar y cambiar la salida.
+    for warning in subtitles.warnings.iter().chain(&audio_warnings) {
+        reporter.warn(warning.as_str());
+    }
 
     let parent = work_parent(options, &output)?;
     let work_dir = WorkDir::open(&parent, &identity, options.restart)?;
@@ -395,16 +415,32 @@ fn restore(
         });
     }
 
-    let audio = match &audio_info {
-        Some(audio_info) => Some(match work_dir.saved_audio(&toolbox.ffprobe, cancel)? {
-            Some(audio) => audio,
-            None => work.restore_audio(audio_info, &mut reporter)?,
-        }),
-        None => {
-            reporter.warn("la entrada no tiene audio; la salida tampoco lo tendrá");
-            None
+    if audio_infos.is_empty() {
+        reporter.warn("la entrada no tiene audio; la salida tampoco lo tendrá");
+    }
+    let mut audio: Vec<(PathBuf, Tags)> = Vec::with_capacity(audio_infos.len());
+    for (number, info) in audio_infos.iter().enumerate() {
+        check(cancel)?;
+        let restored = work_dir
+            .saved_audio(&toolbox.ffprobe, info.position, cancel)
+            .and_then(|saved| match saved {
+                Some(saved) => Ok(saved),
+                None => work.restore_audio(info, (number, audio_infos.len()), &mut reporter),
+            });
+        match restored {
+            Ok(path) => audio.push((path, info.tags.clone())),
+            // Solo se puede prescindir de las pistas adicionales.
+            Err(error) if info.position == 0 || is_cancelled(&error) => return Err(error),
+            Err(error) => {
+                check(cancel)?;
+                reporter.warn(format!(
+                    "se omite la pista de audio {}: {error:#}",
+                    info.position + 1
+                ));
+            }
         }
-    };
+    }
+    ensure_default_audio(&mut audio);
     check(cancel)?;
 
     let (segments, frames) = work.encode_segments(&chunks, &ai, &saved, &mut reporter)?;
@@ -421,24 +457,92 @@ fn restore(
     }
     check(cancel)?;
 
-    let assembled = work.assemble(&segments, audio.as_deref(), extension, &mut reporter)?;
+    let mut included = Tracks {
+        container,
+        audio: &audio,
+        subtitles: &subtitles.kept,
+        attachments: subtitles.attachments,
+    };
+    let assembled = match work.assemble(&segments, included, &mut reporter) {
+        Ok(assembled) => assembled,
+        Err(error) if !included.subtitles.is_empty() && !is_cancelled(&error) => {
+            check(cancel)?;
+            reporter.warn(format!("no se pudieron incluir los subtítulos: {error:#}"));
+            included.subtitles = &[];
+            included.attachments = false;
+            work.assemble(&segments, included, &mut reporter)?
+        }
+        Err(error) => return Err(error),
+    };
     check(cancel)?;
 
-    // En MKV la duración es la del contenedor, que incluye el audio.
-    let longest = match &audio {
-        Some(audio) if extension == "mkv" => {
-            video_seconds.max(container_seconds(&toolbox.ffprobe, audio)?)
+    // En MKV la duración es la del contenedor, que incluye el audio y los
+    // subtítulos; estos pueden alargarla sin límite conocido.
+    let longest = match container {
+        Container::Mkv if !included.subtitles.is_empty() => f64::INFINITY,
+        Container::Mkv => {
+            let mut longest = video_seconds;
+            for (path, _) in included.audio {
+                longest = longest.max(container_seconds(&toolbox.ffprobe, path)?);
+            }
+            longest
         }
-        _ => video_seconds,
+        Container::Mp4 => video_seconds,
     };
     verify(&toolbox.ffprobe, &assembled, size, (video_seconds, longest))?;
+    verify_tracks(&toolbox.ffprobe, &assembled, included)?;
     check(cancel)?;
 
     // El nombre por defecto se vuelve a elegir: pudo ocuparse entretanto.
-    let output = resolve_output(&input, options.output.as_deref())?;
+    let output = resolve_output(&input, options.output.as_deref(), options.container)?;
     move_file(&assembled, &output)?;
     work_dir.complete();
     Ok(output)
+}
+
+/// Separa las pistas de audio utilizables de los avisos de las que no lo son.
+///
+/// # Errores
+///
+/// Falla si la que no sirve es la primera.
+fn audio_tracks(
+    probed: Vec<anyhow::Result<AudioInfo>>,
+) -> anyhow::Result<(Vec<AudioInfo>, Vec<String>)> {
+    let mut tracks = Vec::new();
+    let mut warnings = Vec::new();
+    for (position, track) in probed.into_iter().enumerate() {
+        match track {
+            Ok(info) => tracks.push(info),
+            Err(error) if position == 0 => return Err(error),
+            Err(error) => warnings.push(format!("se omite una pista de audio: {error:#}")),
+        }
+    }
+    Ok((tracks, warnings))
+}
+
+/// Marca la primera pista de audio como predeterminada si ninguna lo es.
+fn ensure_default_audio(audio: &mut [(PathBuf, Tags)]) {
+    if audio
+        .iter()
+        .any(|(_, tags)| tags.flags.contains(&"default"))
+    {
+        return;
+    }
+    if let Some((_, tags)) = audio.first_mut() {
+        tags.flags.insert(0, "default");
+    }
+}
+
+/// Lo que acompaña al vídeo en la salida.
+#[derive(Debug, Clone, Copy)]
+struct Tracks<'a> {
+    container: Container,
+    /// Audios restaurados, con los metadatos de su pista original.
+    audio: &'a [(PathBuf, Tags)],
+    /// Subtítulos de la entrada, con su códec de salida.
+    subtitles: &'a [(Subtitle, &'static str)],
+    /// Copiar los adjuntos de la entrada.
+    attachments: bool,
 }
 
 /// Parte del vídeo que cubren los segmentos guardados.
@@ -480,17 +584,23 @@ impl Work<'_> {
         command
     }
 
-    /// Mide y restaura el audio; devuelve el archivo creado.
+    /// Mide y restaura una pista de audio; devuelve el archivo creado.
+    ///
+    /// `track` es su número, desde cero, y cuántas se restauran.
     fn restore_audio(
         &self,
         audio_info: &AudioInfo,
+        track: (usize, usize),
         reporter: &mut Reporter<'_>,
     ) -> anyhow::Result<PathBuf> {
         let preset = self.options.preset;
-        reporter.phase(Phase::Audio, 0.0);
+        let position = audio_info.position;
+        let overall = |fraction: f64| (track.0 as f64 + fraction) / track.1 as f64;
+        reporter.phase(Phase::Audio, overall(0.0));
         let loudness = audio::measure(
             &self.toolbox.ffmpeg,
             self.input,
+            position,
             preset,
             audio_info.channels,
             self.cancel,
@@ -502,7 +612,8 @@ impl Work<'_> {
         command
             .arg("-i")
             .arg(self.input)
-            .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-af", &chain])
+            .args(["-map", &format!("0:a:{position}")])
+            .args(["-vn", "-sn", "-dn", "-af", &chain])
             .args(audio::encode_args(audio_info.channels))
             .arg(&partial);
         let microseconds = self.info.duration * 1e6;
@@ -515,13 +626,13 @@ impl Work<'_> {
             // La primera mitad de la fase es la medición.
             &mut |done| {
                 let fraction = (done as f64 / microseconds).min(1.0);
-                reporter.phase(Phase::Audio, 0.5 + fraction / 2.0);
+                reporter.phase(Phase::Audio, overall(0.5 + fraction / 2.0));
             },
         )
         .context("falló la restauración del audio")?;
         // Un `ffmpeg` interrumpido puede acabar bien con un archivo a medias.
         check(self.cancel)?;
-        let output = self.dir.join(resume::AUDIO);
+        let output = self.dir.join(resume::audio_name(position));
         resume::commit(&partial, &output)?;
         Ok(output)
     }
@@ -674,12 +785,12 @@ impl Work<'_> {
         Ok((encoded, end || short))
     }
 
-    /// Une los segmentos y el audio sin recodificar.
+    /// Une los segmentos, el audio y los subtítulos sin recodificar (salvo los
+    /// subtítulos que deban convertirse).
     fn assemble(
         &self,
         segments: &[String],
-        audio: Option<&Path>,
-        extension: &str,
+        tracks: Tracks<'_>,
         reporter: &mut Reporter<'_>,
     ) -> anyhow::Result<PathBuf> {
         reporter.assemble();
@@ -691,27 +802,47 @@ impl Work<'_> {
         fs::write(self.dir.join("lista.txt"), list)
             .context("no se pudo escribir la lista de segmentos")?;
 
-        let output = self.dir.join(format!("salida.{extension}"));
+        let output = self
+            .dir
+            .join(format!("salida.{}", tracks.container.extension()));
         let mut command = self.ffmpeg();
         command
             .current_dir(self.dir)
             .args(["-f", "concat", "-safe", "0", "-i", "lista.txt"]);
-        if let Some(audio) = audio {
-            command.arg("-i").arg(audio);
+        for (path, _) in tracks.audio {
+            command.arg("-i").arg(path);
         }
-        // La entrada original aporta los metadatos y capítulos.
+        // La entrada original aporta los subtítulos, metadatos y capítulos.
         command.arg("-i").arg(self.input).args(["-map", "0:v:0"]);
-        let original = if audio.is_some() {
-            command.args(["-map", "1:a:0"]);
-            "2"
-        } else {
-            "1"
-        };
+        for input in 1..=tracks.audio.len() {
+            command.args(["-map", &format!("{input}:a:0")]);
+        }
+        let original = (tracks.audio.len() + 1).to_string();
+        for (subtitle, _) in tracks.subtitles {
+            command.args(["-map", &format!("{original}:s:{}", subtitle.position)]);
+        }
+        if tracks.attachments {
+            command.args(["-map", &format!("{original}:t?")]);
+        }
+        command.args(["-c", "copy"]);
+        for (index, &(_, codec)) in tracks.subtitles.iter().enumerate() {
+            if codec != "copy" {
+                command.arg(format!("-c:s:{index}")).arg(codec);
+            }
+        }
         command
-            .args(["-c", "copy", "-map_metadata", original])
+            .args(["-map_metadata", &original])
             // Los fotogramas ya están girados.
-            .args(["-metadata:s:v:0", "rotate="]);
-        if extension == "mp4" {
+            .args(["-metadata:s:v:0", "rotate="])
+            // Al fijar las marcas de otras pistas, `ffmpeg` no pone ninguna.
+            .args(["-disposition:v:0", "default"]);
+        for (index, (_, tags)) in tracks.audio.iter().enumerate() {
+            command.args(tags.output_args('a', index));
+        }
+        for (index, (subtitle, _)) in tracks.subtitles.iter().enumerate() {
+            command.args(subtitle.tags.output_args('s', index));
+        }
+        if tracks.container == Container::Mp4 {
             command
                 .args(["-movflags", "+faststart", "-video_track_timescale"])
                 .arg(self.fps.num().to_string());
@@ -924,8 +1055,13 @@ fn occupied(path: &Path) -> bool {
 }
 
 /// Ruta de salida: la pedida, si es válida y está libre, o la primera libre de
-/// `<nombre>_restaurado.mp4`, `<nombre>_restaurado_2.mp4`...
-fn resolve_output(input: &Path, explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
+/// `<nombre>_restaurado.mp4`, `<nombre>_restaurado_2.mp4`... (o `.mkv`, según
+/// `container`).
+fn resolve_output(
+    input: &Path,
+    explicit: Option<&Path>,
+    container: Container,
+) -> anyhow::Result<PathBuf> {
     if let Some(output) = explicit {
         if !has_extension(output, "mp4") && !has_extension(output, "mkv") {
             anyhow::bail!("la salida debe ser .mp4 o .mkv: {}", output.display());
@@ -953,7 +1089,8 @@ fn resolve_output(input: &Path, explicit: Option<&Path>) -> anyhow::Result<PathB
         if number > 1 {
             name.push(format!("_{number}"));
         }
-        name.push(".mp4");
+        name.push(".");
+        name.push(container.extension());
         let candidate = input.with_file_name(name);
         if !occupied(&candidate) {
             return Ok(candidate);
@@ -997,6 +1134,22 @@ fn verify(
             info.duration,
             seconds.0
         );
+    }
+    Ok(())
+}
+
+/// Comprueba que el resultado tenga las pistas de audio y subtítulos previstas.
+fn verify_tracks(ffprobe: &Path, file: &Path, tracks: Tracks<'_>) -> anyhow::Result<()> {
+    for (selector, name, expected) in [
+        ("a", "audio", tracks.audio.len()),
+        ("s", "subtítulos", tracks.subtitles.len()),
+    ] {
+        let found = tools::probe_streams(ffprobe, file, selector, "stream=index")
+            .context("no se pudo verificar el resultado")?
+            .len();
+        if found != expected {
+            anyhow::bail!("el resultado tiene {found} pistas de {name} en lugar de {expected}");
+        }
     }
     Ok(())
 }
@@ -1053,7 +1206,14 @@ mod tests {
             "peli.vieja_restaurado_2.mp4",
             "peli.vieja_restaurado_3.mp4",
         ] {
-            let output = resolve_output(&input, None).expect("salida");
+            let output = resolve_output(&input, None, Container::Mp4).expect("salida");
+
+            assert_eq!(output, tmp.path().join(expected));
+            touch(&output);
+        }
+        // Cada formato numera por su cuenta.
+        for expected in ["peli.vieja_restaurado.mkv", "peli.vieja_restaurado_2.mkv"] {
+            let output = resolve_output(&input, None, Container::Mkv).expect("salida");
 
             assert_eq!(output, tmp.path().join(expected));
             touch(&output);
@@ -1069,7 +1229,9 @@ mod tests {
         touch(&input);
         assert!(validate_input(&input).is_ok());
 
-        let resolve = |name: &str| resolve_output(&input, Some(&tmp.path().join(name)));
+        // La extensión explícita manda sobre el formato elegido.
+        let resolve =
+            |name: &str| resolve_output(&input, Some(&tmp.path().join(name)), Container::Mp4);
         assert!(resolve("salida.MKV").is_ok());
         assert!(resolve("salida.avi").is_err());
         assert!(resolve("salida").is_err());
@@ -1164,6 +1326,44 @@ mod tests {
         assert!(is_cancelled(&error));
         assert!(is_cancelled(&anyhow::anyhow!("fallo").context(Cancelled)));
         assert!(!is_cancelled(&anyhow::anyhow!("fallo")));
+    }
+
+    #[test]
+    fn solo_la_primera_pista_de_audio_es_imprescindible() {
+        let info = |position| AudioInfo {
+            position,
+            tags: Tags::default(),
+            codec: "aac".to_string(),
+            sample_rate: 48000,
+            channels: 2,
+        };
+
+        let (tracks, warnings) =
+            audio_tracks(vec![Ok(info(0)), Err(anyhow::anyhow!("rota")), Ok(info(2))])
+                .expect("la primera sirve");
+
+        assert_eq!(tracks, [info(0), info(2)]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(audio_tracks(vec![Err(anyhow::anyhow!("rota")), Ok(info(1))]).is_err());
+    }
+
+    #[test]
+    fn siempre_hay_un_audio_predeterminado() {
+        let track = |flags: &[&'static str]| {
+            let tags = Tags {
+                flags: flags.to_vec(),
+                ..Tags::default()
+            };
+            (PathBuf::new(), tags)
+        };
+
+        let mut none = [track(&["comment"]), track(&[])];
+        ensure_default_audio(&mut none);
+        assert_eq!(none, [track(&["default", "comment"]), track(&[])]);
+
+        let mut second = [track(&[]), track(&["default"])];
+        ensure_default_audio(&mut second);
+        assert_eq!(second, [track(&[]), track(&["default"])]);
     }
 
     #[test]
@@ -1483,7 +1683,7 @@ mod tests {
             assert_eq!(saved_job(&options), Some(SavedJob { done: 2, chunks: 4 }));
             let folder = work_folder(tmp.path());
             let files = [
-                "audio.m4a",
+                "audio_00.m4a",
                 "segmento_00000_50.mp4",
                 "segmento_00001_50.mp4",
             ]
@@ -1500,6 +1700,192 @@ mod tests {
                 fs::read(&reference).expect("leer")
             );
             assert_eq!(entries(tmp.path()).len(), 3);
+        }
+
+        /// Genera `entrada.mkv`, de 7 s, con dos audios y dos subtítulos.
+        fn multi_track(toolbox: &Toolbox, dir: &Path) -> PathBuf {
+            fs::write(
+                dir.join("textos.srt"),
+                "1\n00:00:01,000 --> 00:00:02,000\nuno\n\n\
+                 2\n00:00:05,500 --> 00:00:06,500\ndos\n",
+            )
+            .expect("escribir subtítulos");
+            let inputs = "-f lavfi -t 7 -i testsrc2=s=64x48:r=25 \
+                          -f lavfi -t 7 -i sine=f=440:r=44100 \
+                          -f lavfi -t 5 -i sine=f=880:r=44100 \
+                          -i textos.srt -i textos.srt";
+            let outputs = "-map 0:v -map 1:a -map 2:a -map 3:s -map 4:s \
+                           -c:v ffv1 -c:a pcm_s16le -c:s:0 srt -c:s:1 ass \
+                           -metadata:s:a:0 language=spa -metadata:s:a:0 title=Castellano \
+                           -metadata:s:a:1 language=eng \
+                           -metadata:s:s:0 language=spa \
+                           -metadata:s:s:1 language=eng -metadata:s:s:1 title=Estilos \
+                           -disposition:a:0 default -disposition:a:1 comment \
+                           -disposition:s:0 forced -disposition:s:1 0 \
+                           entrada.mkv";
+            let args: Vec<&str> = inputs
+                .split_whitespace()
+                .chain(outputs.split_whitespace())
+                .collect();
+            ffmpeg(toolbox, dir, &args);
+            dir.join("entrada.mkv")
+        }
+
+        /// Códec y metadatos de los flujos `selector` de `file`.
+        fn streams(toolbox: &Toolbox, file: &Path, selector: &str) -> Vec<(String, Tags)> {
+            let entries = format!("stream=index,codec_name{}", tracks::ENTRIES);
+            tools::probe_streams(&toolbox.ffprobe, file, selector, &entries)
+                .expect("analizar")
+                .iter()
+                .map(|entries| {
+                    let codec = entries.get("stream.codec_name").expect("códec").clone();
+                    (codec, Tags::from_entries(entries))
+                })
+                .collect()
+        }
+
+        /// Segundo en que empieza el primer texto del subtítulo `s:position`.
+        fn first_subtitle(toolbox: &Toolbox, file: &Path, position: usize) -> f64 {
+            let output = tools::command(&toolbox.ffmpeg)
+                .args(["-v", "error", "-nostdin", "-i"])
+                .arg(file)
+                .args(["-map", &format!("0:s:{position}"), "-f", "srt", "-"])
+                .output()
+                .expect("ejecutar ffmpeg");
+            assert!(output.status.success());
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let start = text
+                .lines()
+                .find_map(|line| line.split_once(" --> "))
+                .unwrap_or_else(|| panic!("sin textos: {text}"))
+                .0;
+            start
+                .trim()
+                .replace(',', ".")
+                .split(':')
+                .fold(0.0, |total, part| {
+                    total * 60.0 + part.parse::<f64>().expect("instante")
+                })
+        }
+
+        fn languages(streams: &[(String, Tags)]) -> Vec<Option<&str>> {
+            streams
+                .iter()
+                .map(|(_, tags)| tags.language.as_deref())
+                .collect()
+        }
+
+        fn codecs(streams: &[(String, Tags)]) -> Vec<&str> {
+            streams.iter().map(|(codec, _)| codec.as_str()).collect()
+        }
+
+        #[test]
+        #[ignore = "requiere ffmpeg en el PATH"]
+        fn mp4_conserva_los_audios_y_convierte_los_subtitulos() {
+            let toolbox = toolbox();
+            let tmp = tempfile::tempdir().expect("directorio temporal");
+            let input = multi_track(&toolbox, tmp.path());
+
+            let (output, warnings) = restore_ok(&toolbox, &options(&input));
+
+            let audio = streams(&toolbox, &output, "a");
+            assert_eq!(codecs(&audio), ["aac", "aac"]);
+            assert_eq!(languages(&audio), [Some("spa"), Some("eng")]);
+            assert_eq!(audio[0].1.flags, ["default"]);
+            assert_eq!(audio[1].1.flags, ["comment"]);
+            let subtitles = streams(&toolbox, &output, "s");
+            assert_eq!(codecs(&subtitles), ["mov_text", "mov_text"]);
+            assert_eq!(languages(&subtitles), [Some("spa"), Some("eng")]);
+            assert!(subtitles[0].1.flags.contains(&"forced"), "{subtitles:?}");
+            // El muxer MP4 activa la primera pista de cada tipo si ninguna lo está.
+            assert!(!subtitles[1].1.flags.contains(&"default"), "{subtitles:?}");
+            for position in 0..2 {
+                let start = first_subtitle(&toolbox, &output, position);
+                assert!((start - 1.0).abs() < 0.1, "{start}");
+            }
+            assert!(
+                warnings.iter().any(|warning| warning.contains("estilos")),
+                "{warnings:?}"
+            );
+        }
+
+        #[test]
+        #[ignore = "requiere ffmpeg en el PATH"]
+        fn mkv_conserva_los_codecs_de_los_subtitulos() {
+            let toolbox = toolbox();
+            let tmp = tempfile::tempdir().expect("directorio temporal");
+            let input = multi_track(&toolbox, tmp.path());
+            let options = Options {
+                output: Some(tmp.path().join("salida.mkv")),
+                ..options(&input)
+            };
+
+            let (output, _) = restore_ok(&toolbox, &options);
+
+            let audio = streams(&toolbox, &output, "a");
+            assert_eq!(codecs(&audio), ["aac", "aac"]);
+            assert_eq!(languages(&audio), [Some("spa"), Some("eng")]);
+            assert_eq!(audio[0].1.title.as_deref(), Some("Castellano"));
+            let subtitles = streams(&toolbox, &output, "s");
+            assert_eq!(codecs(&subtitles), ["subrip", "ass"]);
+            assert_eq!(languages(&subtitles), [Some("spa"), Some("eng")]);
+            assert_eq!(subtitles[1].1.title.as_deref(), Some("Estilos"));
+            assert!(subtitles[0].1.flags.contains(&"forced"), "{subtitles:?}");
+        }
+
+        #[test]
+        #[ignore = "requiere ffmpeg en el PATH"]
+        fn los_subtitulos_siguen_sincronizados_con_marcas_desplazadas() {
+            let toolbox = toolbox();
+            let tmp = tempfile::tempdir().expect("directorio temporal");
+            multi_track(&toolbox, tmp.path());
+            ffmpeg(
+                &toolbox,
+                tmp.path(),
+                &[
+                    "-itsoffset",
+                    "50",
+                    "-i",
+                    "entrada.mkv",
+                    "-map",
+                    "0",
+                    "-c",
+                    "copy",
+                    "-copyts",
+                    "desplazada.mkv",
+                ],
+            );
+
+            let input = tmp.path().join("desplazada.mkv");
+            let (output, _) = restore_ok(&toolbox, &options(&input));
+
+            for position in 0..2 {
+                let start = first_subtitle(&toolbox, &output, position);
+                assert!((start - 1.0).abs() < 0.1, "{start}");
+            }
+        }
+
+        #[test]
+        #[ignore = "requiere ffmpeg en el PATH"]
+        fn reanudar_reutiliza_todas_las_pistas_de_audio() {
+            let toolbox = toolbox();
+            let tmp = tempfile::tempdir().expect("directorio temporal");
+            let options = options(&multi_track(&toolbox, tmp.path()));
+            let (reference, _) = restore_ok(&toolbox, &options);
+
+            interrupt(&toolbox, &options, 3);
+            let folder = work_folder(tmp.path());
+            let files = ["audio_00.m4a", "audio_01.m4a"].map(|name| folder.join(name));
+            let before = dates(&files);
+
+            let (output, seen) = watch(&toolbox, &options, &files);
+
+            assert_eq!(seen.resumed, Some((2, 4)));
+            assert_eq!(seen.dates, before);
+            assert_eq!(
+                fs::read(&output).expect("leer"),
+                fs::read(&reference).expect("leer")
+            );
         }
 
         #[test]

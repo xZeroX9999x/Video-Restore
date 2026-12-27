@@ -3,7 +3,7 @@
 //! Cada herramienta se busca, en este orden, en la carpeta `bin/` situada junto
 //! al ejecutable, en `./bin` del directorio actual y en el `PATH`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -415,6 +415,34 @@ pub(crate) fn probe_entries_with(
     entries: &str,
     extra: &[&str],
 ) -> anyhow::Result<HashMap<String, String>> {
+    probe_output(ffprobe, input, stream, entries, extra).map(|output| parse_sections(&output))
+}
+
+/// Consulta las entradas `entries` de cada flujo de `selector`; un mapa por
+/// flujo, ordenados por índice. `entries` debe incluir `index`.
+///
+/// Las claves son las de [`probe_entries`] (`stream.TAG:language`).
+///
+/// # Errores
+///
+/// Los mismos que [`probe_entries`].
+pub(crate) fn probe_streams(
+    ffprobe: &Path,
+    input: &Path,
+    selector: &str,
+    entries: &str,
+) -> anyhow::Result<Vec<HashMap<String, String>>> {
+    probe_output(ffprobe, input, selector, entries, &[]).map(|output| parse_streams(&output))
+}
+
+/// Ejecuta `ffprobe` y devuelve su salida estándar.
+fn probe_output(
+    ffprobe: &Path,
+    input: &Path,
+    stream: &str,
+    entries: &str,
+    extra: &[&str],
+) -> anyhow::Result<String> {
     let output = command(ffprobe)
         .args(["-v", "error", "-select_streams", stream])
         .args(extra)
@@ -440,7 +468,45 @@ pub(crate) fn probe_entries_with(
         );
     }
 
-    Ok(parse_sections(&String::from_utf8_lossy(&output.stdout)))
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Separa las secciones `[STREAM]` de `ffprobe`, una por índice de flujo.
+///
+/// Si un flujo se repite (en los TS) se conserva la primera aparición.
+fn parse_streams(output: &str) -> Vec<HashMap<String, String>> {
+    let mut open: Vec<&str> = Vec::new();
+    let mut current = HashMap::new();
+    let mut streams = BTreeMap::new();
+
+    for line in output.lines().map(str::trim) {
+        if let Some(tag) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            if !tag.starts_with('/') {
+                open.push(tag);
+            } else if open.pop() == Some("STREAM") {
+                let entries: HashMap<String, String> = std::mem::take(&mut current);
+                if let Some(index) = entries
+                    .get("stream.index")
+                    .and_then(|value| value.parse::<u32>().ok())
+                {
+                    streams.entry(index).or_insert(entries);
+                }
+            }
+            continue;
+        }
+
+        if open.last() == Some(&"STREAM")
+            && let Some((key, value)) = line.split_once('=')
+            && value != "N/A"
+        {
+            current.insert(format!("stream.{key}"), value.to_string());
+        }
+    }
+
+    streams.into_values().collect()
 }
 
 /// Extrae las claves de las secciones `[STREAM]`, `[FORMAT]` y `[SIDE_DATA]`
@@ -659,6 +725,29 @@ mod tests {
                 ("stream.height".to_string(), "480".to_string()),
                 ("side_data.rotation".to_string(), "90".to_string()),
             ])
+        );
+    }
+
+    #[test]
+    fn un_mapa_por_flujo_ordenado_y_sin_repetidos() {
+        let streams = parse_streams(
+            "[PROGRAM]\n[STREAM]\nindex=2\nTAG:language=eng\n[/STREAM]\n[/PROGRAM]\n\
+             [STREAM]\nindex=1\nDISPOSITION:default=1\nduration=N/A\n[/STREAM]\n\
+             [STREAM]\nindex=2\nTAG:language=fra\n[/STREAM]\n",
+        );
+        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|&(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        };
+
+        assert_eq!(
+            streams,
+            [
+                map(&[("stream.index", "1"), ("stream.DISPOSITION:default", "1")]),
+                map(&[("stream.index", "2"), ("stream.TAG:language", "eng")]),
+            ]
         );
     }
 
