@@ -1,7 +1,7 @@
 # STATE.md — Seguimiento persistente de `vidrestore-rs`
 
-**Estado Global:** `FASE 1 - EN CURSO`
-**Tarea Activa:** `T1.2`
+**Estado Global:** `FASE 2 - EN CURSO`
+**Tarea Activa:** `T2.1`
 
 ## Decisiones de Arquitectura
 
@@ -31,7 +31,7 @@
 
 ### Fase 1 — Detección de Motores y GPU
 - [x] `T1.1`: Implementar `src/tools.rs` para detectar binarios portables (`./bin/` primero, luego `PATH`, con `.exe` automático en Windows) para `ffmpeg`, `ffprobe`, `realesrgan-ncnn-vulkan` y `rife-ncnn-vulkan`.
-- [ ] `T1.2`: Implementar `src/encoder.rs` para detectar encoders por hardware disponibles (`h264_nvenc`, `hevc_nvenc`, `h264_amf`, `hevc_amf`, `h264_qsv`, `hevc_qsv`) con fallback seguro a `libx264`/`libx265`.
+- [x] `T1.2`: Implementar `src/encoder.rs` para detectar encoders por hardware disponibles (`h264_nvenc`, `hevc_nvenc`, `h264_amf`, `hevc_amf`, `h264_qsv`, `hevc_qsv`) con fallback seguro a `libx264`/`libx265`.
 
 ### Fase 2 — Filtros Agresivos, Audio y Segmentación
 - [ ] `T2.1`: Implementar `src/filters.rs` con presets `Balanced`, `Aggressive` y `Nuclear` (pre-limpieza y post-masterización anti-plástico con supersampling 4x a 2x y grano orgánico).
@@ -64,3 +64,8 @@
 - `src/tools.rs`: `Toolbox::detect()` busca en `bin/` junto al ejecutable, `./bin` y `PATH`; admite `bin/<herramienta>/` para los paquetes ncnn con modelos.
 - Gates, clippy y 8 tests pasan; también `cargo check --no-default-features --target x86_64-pc-windows-gnu`. Detección real de ffmpeg/ffprobe comprobada.
 - Real-ESRGAN y RIFE no están instalados en este equipo: su detección solo está cubierta por tests.
+
+### 2026-12-27 — T1.2
+- `src/encoder.rs`: `detect(ffmpeg, codec)` elige el primero que completa una codificación mínima (NVENC, AMF, QSV, CPU), con límite de 15 s por prueba.
+- Gates, clippy (Linux y Windows) y tests pasan; fallback a CPU comprobado con ffmpeg real. PENDIENTE: validar NVENC/AMF/QSV en un PC con Windows.
+- Idea para T5.1 (fuera del plan): `h264_mediacodec` codifica en este teléfono. Tests con ffmpeg real: `cargo test -- --include-ignored`.
