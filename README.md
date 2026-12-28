@@ -82,8 +82,8 @@ cargo run --release
 ```
 
 La primera orden descarga FFmpeg, Real-ESRGAN y RIFE en `bin\` (unos 600 MB). La
-última abre la ventana: arrastra los vídeos, elige las opciones y pulsa
-«Iniciar».
+última abre la ventana: arrastra los vídeos o pulsa «Abrir archivo», elige las
+opciones y pulsa «Iniciar».
 
 Desde la línea de órdenes:
 
@@ -151,7 +151,6 @@ películas reales.
 - Los subtítulos ocultos (CEA-608) y el teletexto se pierden.
 - Con varias pistas, el audio tarda proporcionalmente más.
 - Al reanudar se repite el segmento que estaba a medias.
-- La ventana no tiene botón para abrir archivos: hay que arrastrarlos.
 - `restaurar_nuclear.bat` no recibe bien una ruta que contiene `&` y no tiene
   espacios. En ese caso, usa la ventana.
 

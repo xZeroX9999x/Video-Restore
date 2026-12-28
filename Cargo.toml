@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe"]
+gui = ["dep:eframe", "dep:rfd"]
 
 [dependencies]
 anyhow = "1.0"
@@ -25,3 +25,5 @@ clap = { version = "4.6", features = ["derive"] }
 tempfile = "3.27"
 # El backend glow evita compilar wgpu; el núcleo no lleva dependencias gráficas (Android).
 eframe = { version = "0.38.1", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+# Selector de archivos nativo.
+rfd = { version = "0.18", optional = true }

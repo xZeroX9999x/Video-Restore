@@ -1,4 +1,4 @@
-//! Interfaz gráfica: soltar vídeos, elegir opciones y seguir el avance.
+//! Interfaz gráfica: soltar o abrir vídeos, elegir opciones y seguir el avance.
 //!
 //! El estado y su lógica ([`Model`]) no dependen de la ventana: la restauración
 //! se inyecta y corre en un hilo de trabajo que informa por un canal. El hilo de
@@ -19,6 +19,7 @@ use crate::cli::{format_eta, resumed_message};
 use crate::encoder::Codec;
 use crate::filters::{Preset, Upscale};
 use crate::pipeline::{self, Event, Options, Progress, SavedJob};
+use crate::sidecar::VIDEO_EXTENSIONS;
 use crate::tools::Toolbox;
 use crate::tracks::Container;
 
@@ -124,8 +125,18 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         draw(&mut self.model, ui);
+        if std::mem::take(&mut self.model.open_requested) {
+            // Se crea aquí, que es donde está la ventana; con ella como padre,
+            // el diálogo queda por encima.
+            let dialog = rfd::FileDialog::new()
+                .set_title("Elige los vídeos")
+                .add_filter("Vídeos", &VIDEO_EXTENSIONS)
+                .add_filter("Todos los archivos", &["*"])
+                .set_parent(&*frame);
+            self.model.pick(move || dialog.pick_files());
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -241,6 +252,10 @@ struct Model {
     progress: Option<Progress>,
     /// Avisos desde el último «Iniciar».
     warnings: Vec<String>,
+    /// Selector de archivos abierto: por aquí llega lo elegido.
+    picker: Option<Receiver<Vec<PathBuf>>>,
+    /// Se pulsó «Abrir archivo»; lo atiende [`App`], que tiene la ventana.
+    open_requested: bool,
     restore: Restore,
     wake: Wake,
 }
@@ -256,6 +271,8 @@ impl Model {
             summary: None,
             progress: None,
             warnings: Vec::new(),
+            picker: None,
+            open_requested: false,
             restore,
             wake,
         }
@@ -271,6 +288,59 @@ impl Model {
 
     fn has_finished(&self) -> bool {
         self.queue.iter().any(|item| !item.status.is_pending())
+    }
+
+    fn is_picking(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    /// Ejecuta `choose` en otro hilo, para no congelar la interfaz, salvo que
+    /// ya haya un selector abierto.
+    fn pick(&mut self, choose: impl FnOnce() -> Option<Vec<PathBuf>> + Send + 'static) {
+        if self.is_picking() {
+            return;
+        }
+        let (sender, chosen) = mpsc::channel();
+        let wake = Arc::clone(&self.wake);
+        let spawned = thread::Builder::new()
+            .name("selector".to_string())
+            .spawn(move || {
+                // Declarado antes que `channel`: se suelta después, y la
+                // interfaz despierta con el canal ya cerrado.
+                let _wake_at_end = WakeOnDrop(wake);
+                let channel = sender;
+                // Sin receptor ya no hay a quién informar.
+                let _ = channel.send(choose().unwrap_or_default());
+            });
+
+        match spawned {
+            Ok(_) => self.picker = Some(chosen),
+            Err(error) => self
+                .warnings
+                .push(format!("no se pudo abrir el selector de archivos: {error}")),
+        }
+    }
+
+    /// Añade a la cola lo elegido en el selector, sin bloquearse.
+    fn poll_picker(&mut self) {
+        let Some(picker) = &self.picker else {
+            return;
+        };
+        match picker.try_recv() {
+            Ok(paths) => {
+                self.picker = None;
+                for path in paths {
+                    self.add(path);
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                // Canal cerrado sin respuesta: el hilo sufrió un pánico.
+                self.picker = None;
+                self.warnings
+                    .push("no se pudo abrir el selector de archivos".to_string());
+            }
+        }
     }
 
     /// Añade `path` a la cola, salvo que sea una carpeta o ya esté pendiente.
@@ -431,8 +501,10 @@ impl Model {
         }
     }
 
-    /// Atiende los mensajes pendientes del hilo de trabajo, sin bloquearse.
+    /// Atiende el selector y los mensajes pendientes del hilo de trabajo, sin
+    /// bloquearse.
     fn poll(&mut self) {
+        self.poll_picker();
         loop {
             let received = match &self.job {
                 Some(job) => job.messages.try_recv(),
@@ -534,7 +606,8 @@ impl Model {
         }
     }
 
-    /// Cancela y espera al hilo, para que borre sus temporales.
+    /// Cancela y espera al hilo, para que borre sus temporales. Al del selector
+    /// no se le espera: un diálogo abierto bloquearía el cierre.
     fn shutdown(&mut self) {
         if let Some(job) = self.job.take() {
             job.cancel.store(true, Ordering::Relaxed);
@@ -595,7 +668,7 @@ fn draw(model: &mut Model, ui: &mut egui::Ui) {
             .id_salt("contenido")
             .auto_shrink(false)
             .show(ui, |ui| {
-                draw_drop_zone(ui);
+                draw_drop_zone(model, ui);
                 ui.add_space(8.0);
                 let idle = !model.is_running();
                 ui.add_enabled_ui(idle, |ui| draw_settings(&mut model.settings, ui));
@@ -639,7 +712,7 @@ fn draw_buttons(model: &mut Model, ui: &mut egui::Ui) {
     ui.add_space(6.0);
 }
 
-fn draw_drop_zone(ui: &mut egui::Ui) {
+fn draw_drop_zone(model: &mut Model, ui: &mut egui::Ui) {
     let hovering = ui.input(|input| !input.raw.hovered_files.is_empty());
     let visuals = ui.visuals();
     let (stroke, fill, text) = if hovering {
@@ -658,10 +731,21 @@ fn draw_drop_zone(ui: &mut egui::Ui) {
     egui::Frame::group(ui.style())
         .stroke(stroke)
         .fill(fill)
-        .inner_margin(egui::Margin::same(18))
+        // El borde cuenta en el tamaño: con uno más grueso, menos margen.
+        .inner_margin(egui::Margin::same(if hovering { 16 } else { 18 }))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.vertical_centered(|ui| ui.heading(text));
+            ui.vertical_centered(|ui| {
+                ui.heading(text);
+                let button = egui::Button::new("Abrir archivo");
+                if ui
+                    .add_enabled(!model.is_picking(), button)
+                    .on_hover_text("Puedes elegir varios vídeos a la vez.")
+                    .clicked()
+                {
+                    model.open_requested = true;
+                }
+            });
         });
 }
 
@@ -1051,38 +1135,117 @@ mod tests {
         assert!(!model.is_running());
     }
 
-    /// Textos pintados en `shape`.
-    fn texts(shape: &egui::Shape, found: &mut Vec<String>) {
+    /// Textos pintados en `shape`, con el centro de cada uno.
+    fn texts(shape: &egui::Shape, found: &mut Vec<(String, egui::Pos2)>) {
         match shape {
-            egui::Shape::Text(text) => found.push(text.galley.text().to_string()),
+            egui::Shape::Text(text) => found.push((
+                text.galley.text().to_string(),
+                text.visual_bounding_rect().center(),
+            )),
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, found)),
             _ => {}
         }
     }
 
+    /// Dibuja un fotograma sin ventana, con `events` como entrada.
+    fn draw_frame(
+        ctx: &egui::Context,
+        model: &mut Model,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(560.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| draw(model, ui));
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut found);
+        }
+        output.drop_without_applying_deltas();
+        found
+    }
+
     /// Dibuja dos fotogramas sin ventana y devuelve sus textos.
     fn frame(ctx: &egui::Context, model: &mut Model) -> Vec<String> {
-        let mut found = Vec::new();
-        for _ in 0..2 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(560.0, 900.0),
-                )),
-                ..Default::default()
-            };
-            let output = ctx.run_ui(input, |ui| draw(model, ui));
-            found.clear();
-            for clipped in &output.shapes {
-                texts(&clipped.shape, &mut found);
-            }
-            output.drop_without_applying_deltas();
-        }
+        draw_frame(ctx, model, Vec::new());
+        let found: Vec<String> = draw_frame(ctx, model, Vec::new())
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
         assert!(
             !found.iter().any(|text| text.contains("use of")),
             "ids duplicados: {found:?}"
         );
         found
+    }
+
+    #[test]
+    fn elegir_anade_a_la_cola_con_un_solo_selector() {
+        let mut model = model(|_, _, _| Ok("salida.mp4".into()));
+        model.add("a.avi".into());
+        let (release, gate) = mpsc::channel::<()>();
+
+        model.pick(move || {
+            gate.recv_timeout(Duration::from_secs(10)).ok()?;
+            Some(vec!["a.avi".into(), "b.avi".into(), "c.avi".into()])
+        });
+        assert!(model.is_picking());
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        model.pick(move || {
+            flag.store(true, Ordering::Relaxed);
+            None
+        });
+        release.send(()).expect("selector abierto");
+        poll_until(&mut model, |model| !model.is_picking());
+
+        assert!(!ran.load(Ordering::Relaxed));
+        let paths: Vec<PathBuf> = model.queue.iter().map(|item| item.path.clone()).collect();
+        assert_eq!(paths, ["a.avi", "b.avi", "c.avi"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn cancelar_o_fallar_el_selector_lo_libera() {
+        let mut model = model(|_, _, _| Ok("salida.mp4".into()));
+
+        model.pick(|| None);
+        poll_until(&mut model, |model| !model.is_picking());
+        assert!(model.queue.is_empty());
+        assert!(model.warnings.is_empty());
+
+        model.pick(|| panic!("sin diálogo"));
+        poll_until(&mut model, |model| !model.is_picking());
+        assert!(model.queue.is_empty());
+        assert_eq!(model.warnings, ["no se pudo abrir el selector de archivos"]);
+    }
+
+    #[test]
+    fn el_boton_pide_abrir_archivos() {
+        let ctx = egui::Context::default();
+        let mut model = model(|_, _, _| Ok("salida.mp4".into()));
+        frame(&ctx, &mut model);
+        let (_, pos) = draw_frame(&ctx, &mut model, Vec::new())
+            .into_iter()
+            .find(|(text, _)| text == "Abrir archivo")
+            .expect("botón");
+        assert!(!model.open_requested);
+
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let press = vec![egui::Event::PointerMoved(pos), button(true)];
+        draw_frame(&ctx, &mut model, press);
+        draw_frame(&ctx, &mut model, vec![button(false)]);
+
+        assert!(model.open_requested);
     }
 
     #[test]
@@ -1095,7 +1258,7 @@ mod tests {
         let shows = |found: &[String], text: &str| found.iter().any(|t| t.contains(text));
 
         let found = frame(&ctx, &mut model);
-        for text in ["Arrastra", "Formato", "MP4", "MKV"] {
+        for text in ["Arrastra", "Abrir archivo", "Formato", "MP4", "MKV"] {
             assert!(shows(&found, text), "{text}: {found:?}");
         }
         model.add("uno/a.avi".into());

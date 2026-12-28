@@ -58,6 +58,7 @@
 ### Fase 4 — Experiencia Windows (GUI + Portabilidad)
 - [x] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
 - [ ] `T4.2`: Crear script `restaurar_nuclear.bat` (drag & drop rápido sin GUI) y `scripts/setup_bins.ps1` para verificar o guiar la descarga de `ffmpeg`, `realesrgan-ncnn-vulkan` y `rife-ncnn-vulkan` en `./bin/`.
+- [x] `T4.3` (añadida a petición del usuario, 2026-12-28): Botón «Abrir archivo» en la ventana, con el selector nativo del sistema (`rfd`) y varios vídeos a la vez.
 
 ### Fase 5 — Variante Android ARM64
 - [x] `T5.1`: Validar compilación headless (`cargo check --no-default-features`), crear `scripts/build_android.sh` (compilación nativa en Termux y cruzada con `cargo-ndk` para `aarch64-linux-android`) y documentar rutas de ejecución en Android.
@@ -158,3 +159,7 @@
 - `.ssa` se lee como ASS. `.sub`: MicroDVD (con `-subfps` del vídeo como reserva) o VobSub (con su `.idx`; una pista por idioma, solo MKV).
 - Corregido: el bloqueo de la carpeta de trabajo fallaba si otro hilo lanzaba un proceso en ese instante (29 de 500 intentos en la prueba); ahora se reintenta durante 1 s.
 - Gates, clippy (también Windows) y 166 tests pasan, con ffmpeg real. Sin probar: VobSub de un DVD real y Windows.
+
+### 2026-12-28 — T4.3
+- Botón «Abrir archivo» con `rfd` (opcional, solo en la feature `gui`). El diálogo se crea en el hilo de la ventana, con ella como padre, y se espera en otro hilo; al cerrar el programa no se le espera.
+- Gates, clippy (también Windows) y 169 tests pasan. Sin probar: el diálogo real en Windows.

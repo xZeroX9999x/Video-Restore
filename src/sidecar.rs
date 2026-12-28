@@ -30,7 +30,7 @@ const MAX_VOBSUB_BYTES: u64 = 500 * 1024 * 1024;
 const PACK_HEADER: [u8; 4] = [0, 0, 1, 0xBA];
 
 /// Extensiones de los archivos de vídeo.
-const VIDEO_EXTENSIONS: [&str; 18] = [
+pub(crate) const VIDEO_EXTENSIONS: [&str; 18] = [
     "mkv", "mp4", "m4v", "avi", "mov", "mpg", "mpeg", "ts", "m2ts", "mts", "vob", "wmv", "flv",
     "webm", "ogv", "3gp", "divx", "rmvb",
 ];
