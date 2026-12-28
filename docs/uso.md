@@ -11,7 +11,9 @@ Por defecto, la salida es `<nombre>_restaurado.mp4`, junto a la entrada. Con el 
 
 ## Versión portable
 
-Junta en una misma carpeta:
+Descárgala en [Releases](https://github.com/xZeroX9999x/Video-Restore/releases),
+descomprímela y ejecuta una vez `descargar_componentes.bat`. Si compilas el
+programa tú mismo, junta en una misma carpeta:
 
 ```text
 vidrestore-rs.exe        (de target\release\)

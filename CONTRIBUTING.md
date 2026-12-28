@@ -29,6 +29,16 @@ Genera un vídeo degradado, lo restaura y deja una imagen comparativa en
 bash scripts/prueba_e2e.sh
 ```
 
+## Empaquetar para Windows
+
+Desde Linux, genera el instalador, el zip portable y sus sumas SHA-256:
+
+```sh
+bash scripts/empaquetar_windows.sh
+```
+
+Necesita NSIS, zip, MinGW-w64 y el target `x86_64-pc-windows-gnu` de Rust.
+
 ## Estructura del código
 
 | Archivo | Contenido |

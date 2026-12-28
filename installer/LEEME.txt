@@ -1,0 +1,46 @@
+﻿Video-Restore
+=============
+
+Restaurador de vídeos de baja calidad con FFmpeg e IA, para Windows x64.
+
+Versión de prueba: aún no se ha probado a fondo en Windows.
+
+
+Versión portable
+----------------
+
+1. Descomprime el zip en una carpeta donde puedas escribir.
+2. Ejecuta una vez descargar_componentes.bat (unos 600 MB; necesita internet).
+3. Abre vidrestore-rs.exe.
+
+Con la versión instalada, los componentes se eligen en el instalador. Si
+alguno falta, ejecuta descargar_componentes.bat en la carpeta del programa.
+
+
+Uso rápido
+----------
+
+Arrastra uno o varios vídeos sobre restaurar_nuclear.bat para restaurarlos
+con el preset nuclear. Los originales no se modifican.
+
+
+Aviso de Windows SmartScreen
+----------------------------
+
+El programa no está firmado, así que Windows puede avisar al abrirlo. Pulsa
+«Más información» y después «Ejecutar de todas formas».
+
+
+Errores
+-------
+
+Informa de cualquier fallo en:
+https://github.com/xZeroX9999x/Video-Restore/issues
+
+
+Componentes de terceros
+-----------------------
+
+FFmpeg, Real-ESRGAN y RIFE son de terceros, tienen sus propias licencias y
+se descargan de sus sitios. Las licencias de las bibliotecas incluidas en el
+programa están en LICENCIAS-TERCEROS.txt.

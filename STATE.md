@@ -59,6 +59,7 @@
 - [x] `T4.1`: Implementar `src/gui.rs` (bajo `#[cfg(feature = "gui")]`) con `eframe`/`egui`: zona arrastrar y soltar, selector de preset/escala/FPS/códec, progreso en vivo en hilo secundario sin congelar la ventana y botón cancelar.
 - [ ] `T4.2`: Crear script `restaurar_nuclear.bat` (drag & drop rápido sin GUI) y `scripts/setup_bins.ps1` para verificar o guiar la descarga de `ffmpeg`, `realesrgan-ncnn-vulkan` y `rife-ncnn-vulkan` en `./bin/`.
 - [x] `T4.3` (añadida a petición del usuario, 2026-12-28): Botón «Abrir archivo» en la ventana, con el selector nativo del sistema (`rfd`) y varios vídeos a la vez.
+- [x] `T4.4` (añadida a petición del usuario, 2026-12-28): Instalador (NSIS) y zip portable para Windows x64, generados desde Linux con `scripts/empaquetar_windows.sh`.
 
 ### Fase 5 — Variante Android ARM64
 - [x] `T5.1`: Validar compilación headless (`cargo check --no-default-features`), crear `scripts/build_android.sh` (compilación nativa en Termux y cruzada con `cargo-ndk` para `aarch64-linux-android`) y documentar rutas de ejecución en Android.
@@ -163,3 +164,8 @@
 ### 2026-12-28 — T4.3
 - Botón «Abrir archivo» con `rfd` (opcional, solo en la feature `gui`). El diálogo se crea en el hilo de la ventana, con ella como padre, y se espera en otro hilo; al cerrar el programa no se le espera.
 - Gates, clippy (también Windows) y 169 tests pasan. Sin probar: el diálogo real en Windows.
+
+### 2026-12-28 — T4.4
+- Instalador por usuario, sin administrador; descarga los componentes elegidos con `setup_bins.ps1`. No se redistribuyen FFmpeg, Real-ESRGAN ni RIFE, que tienen sus propias licencias.
+- El desinstalador borra solo lo instalado o descargado, nunca la carpeta entera.
+- Versión `0.1.0-beta.1`: contenido, recursos y dependencias del `.exe` comprobados desde Linux. Sin ejecutar en Windows (`T4.2`).
