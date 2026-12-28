@@ -1,0 +1,56 @@
+Video-Restore
+=============
+
+Restaurador de vídeos de baja calidad con FFmpeg, para Android ARM64 (Termux).
+Se usa desde la línea de órdenes.
+
+
+Instalación
+-----------
+
+Cambia ARCHIVO.tar.gz por el nombre del archivo que descargaste. En Termux:
+
+pkg install ffmpeg
+termux-setup-storage
+tar xzf ~/storage/downloads/ARCHIVO.tar.gz
+cd Video-Restore
+bash instalar.sh
+
+
+Uso
+---
+
+vidrestore-rs /storage/emulated/0/Movies/viejo.mp4 \
+  -o /storage/emulated/0/Movies/viejo-restaurado.mp4 \
+  --preset balanced
+
+La codificación por hardware del teléfono se usa automáticamente cuando
+funciona. Para codificar con la CPU (archivos más pequeños, pero más lento),
+añade --no-hw.
+
+Para trabajos largos, ejecuta antes termux-wake-lock y, al acabar,
+termux-wake-unlock.
+
+
+Límites
+-------
+
+No tiene ventana ni IA: el escalado es Lanczos.
+
+
+Más información
+---------------
+
+Guía:
+https://github.com/xZeroX9999x/Video-Restore/blob/main/docs/android.md
+
+Informa de cualquier fallo en:
+https://github.com/xZeroX9999x/Video-Restore/issues
+
+
+Componentes de terceros
+-----------------------
+
+FFmpeg es de terceros, tiene su propia licencia y se instala desde Termux. Las
+licencias de las bibliotecas incluidas en el programa están en
+LICENCIAS-TERCEROS.txt.
