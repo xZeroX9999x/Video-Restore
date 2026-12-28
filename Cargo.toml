@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Restaurador de videos de baja calidad con FFmpeg e IA, con interfaz gráfica opcional"
+license = "MIT"
 publish = false
 
 [lib]

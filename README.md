@@ -8,6 +8,7 @@
   <img src="https://img.shields.io/badge/Android-Termux-48365f?logo=android&logoColor=white" alt="Android con Termux">
   <img src="https://img.shields.io/badge/FFmpeg-obligatorio-48365f?logo=ffmpeg&logoColor=white" alt="FFmpeg obligatorio">
   <img src="https://img.shields.io/badge/IA_en_GPU-Vulkan-48365f?logo=vulkan&logoColor=white" alt="IA en la GPU con Vulkan">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Licencia-MIT-48365f" alt="Licencia MIT"></a>
 </p>
 
 <p align="center">
@@ -163,7 +164,7 @@ películas reales.
 | [Android](docs/android.md) | Compilación y uso en Termux, sin IA |
 | [Contribuir](CONTRIBUTING.md) | Compilación, pruebas y estructura del código |
 
-## Licencias
+## Licencia
 
-FFmpeg, Real-ESRGAN y RIFE son programas de terceros con sus propias licencias y
-no se incluyen aquí. Este proyecto todavía no tiene una licencia definida.
+Este proyecto se distribuye con la [licencia MIT](LICENSE). FFmpeg, Real-ESRGAN y
+RIFE son programas de terceros con sus propias licencias y no se incluyen aquí.
