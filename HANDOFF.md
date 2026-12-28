@@ -104,7 +104,7 @@ Antes: `. ~/.cargo/env; export CARGO_TARGET_DIR="$HOME/.cache/vidrestore-target"
 
 1. Tras cualquier cambio → `cargo fmt --check && cargo clippy --all-targets && cargo check --no-default-features && cargo test -- --include-ignored` → sin avisos ni fallos (unos 2 minutos).
 2. Empaquetar → `. ~/.cache/wintools/env.sh; CARGO_TARGET_DIR="$HOME/.cache/vidrestore-target-win" bash scripts/empaquetar_windows.sh` (NSIS y MinGW están extraídos ahí, sin instalar) → tres archivos en `dist/`. Para Android: `bash scripts/empaquetar_android.sh`, sin `CARGO_TARGET_DIR`.
-3. `T4.2`, en Windows → instalar la `v0.1.0-beta.2`, abrir un clip corto con «Abrir archivo», restaurarlo sin IA y con IA, y desinstalar → el vídeo se ve bien y el desinstalador solo borra lo suyo.
+3. `T4.2`, en Windows (lista completa en `docs/prueba-windows.md`) → instalar la `v0.1.0-beta.2`, abrir un clip corto con «Abrir archivo», restaurarlo sin IA y con IA, y desinstalar → el vídeo se ve bien y el desinstalador solo borra lo suyo.
 
 <!-- AUTO:inicio (lo escribe el hook al cerrar sesión; no editar a mano) -->
 ## Último cierre automático

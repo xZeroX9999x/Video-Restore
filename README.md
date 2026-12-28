@@ -183,6 +183,7 @@ películas reales.
 | [Uso](docs/uso.md) | Opciones, ejemplos, versión portable y reanudación |
 | [Audio y subtítulos](docs/subtitulos.md) | Formatos, nombres de archivo, idiomas y fuentes |
 | [Android](docs/android.md) | Instalación y uso en Termux, sin IA |
+| [Prueba en Windows](docs/prueba-windows.md) | Lista de comprobación de la versión preliminar |
 | [Contribuir](CONTRIBUTING.md) | Compilación, pruebas y estructura del código |
 
 ## Licencia
