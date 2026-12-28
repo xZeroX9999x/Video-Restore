@@ -4,13 +4,16 @@
 
 ## Ventana
 
-Ejecuta el programa sin argumentos, arrastra los vídeos, elige las opciones y
-pulsa «Iniciar». Por defecto, la salida es `<nombre>_restaurado.mp4`, junto a la
-entrada. Con el formato MKV es `<nombre>_restaurado.mkv`.
+Ejecuta el programa sin argumentos, arrastra los vídeos o pulsa «Abrir archivo»,
+elige las opciones y pulsa «Iniciar». Puedes elegir varios a la vez.
+
+Por defecto, la salida es `<nombre>_restaurado.mp4`, junto a la entrada. Con el formato MKV es `<nombre>_restaurado.mkv`.
 
 ## Versión portable
 
-Junta en una misma carpeta:
+Descárgala en [Releases](https://github.com/xZeroX9999x/Video-Restore/releases),
+descomprímela y ejecuta una vez `descargar_componentes.bat`. Si compilas el
+programa tú mismo, junta en una misma carpeta:
 
 ```text
 vidrestore-rs.exe        (de target\release\)

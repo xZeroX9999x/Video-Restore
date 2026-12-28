@@ -71,9 +71,27 @@ aproximada.
 
 ## <img src="docs/img/iconos/inicio.svg" width="26" align="top" alt=""> Inicio rápido en Windows
 
+Descarga una de las dos versiones en
+[Releases](https://github.com/xZeroX9999x/Video-Restore/releases):
+
+| Versión | Cómo se usa |
+| --- | --- |
+| **Instalador** (`…-instalador-x64.exe`) | Ábrelo y sigue los pasos. No pide permisos de administrador y descarga los componentes que elijas. |
+| **Portable** (`…-portable-x64.zip`) | Descomprímelo, ejecuta una vez `descargar_componentes.bat` y abre `vidrestore-rs.exe`. |
+
+FFmpeg es obligatorio; Real-ESRGAN y RIFE son opcionales y necesitan una GPU
+compatible con Vulkan. En la ventana, arrastra los vídeos o pulsa «Abrir
+archivo», elige las opciones y pulsa «Iniciar».
+
+> [!NOTE]
+> Los archivos no están firmados y Windows puede avisar al abrirlos. Puedes
+> comprobarlos con `SHA256SUMS.txt`, incluido en cada versión.
+
+<details>
+<summary><b>Compilar desde el código</b></summary>
+
 Necesitas [Rust](https://rustup.rs) 1.95 o posterior con las herramientas de
-compilación MSVC o GNU y, para la IA, una GPU compatible con Vulkan. En la
-carpeta del proyecto:
+compilación MSVC o GNU. En la carpeta del proyecto:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\setup_bins.ps1 -Download
@@ -82,8 +100,9 @@ cargo run --release
 ```
 
 La primera orden descarga FFmpeg, Real-ESRGAN y RIFE en `bin\` (unos 600 MB). La
-última abre la ventana: arrastra los vídeos, elige las opciones y pulsa
-«Iniciar».
+última abre la ventana.
+
+</details>
 
 Desde la línea de órdenes:
 
@@ -95,11 +114,10 @@ Desde la línea de órdenes:
 > Prueba primero con un clip corto. Con IA, una película puede tardar días.
 
 > [!IMPORTANT]
-> El proyecto está en desarrollo. Todavía no se han probado en Windows la ventana,
-> los scripts, la IA real ni la codificación por GPU.
+> El proyecto está en desarrollo. Todavía no se han probado en Windows el
+> instalador, la ventana, los scripts, la IA real ni la codificación por GPU.
 
-La [guía de uso](docs/uso.md) explica todas las opciones y cómo preparar una
-carpeta portable. Para el móvil, consulta la [guía de Android](docs/android.md).
+La [guía de uso](docs/uso.md) explica todas las opciones. Para el móvil, consulta la [guía de Android](docs/android.md).
 
 ## <img src="docs/img/iconos/etapas.svg" width="26" align="top" alt=""> Cómo funciona
 
@@ -151,7 +169,6 @@ películas reales.
 - Los subtítulos ocultos (CEA-608) y el teletexto se pierden.
 - Con varias pistas, el audio tarda proporcionalmente más.
 - Al reanudar se repite el segmento que estaba a medias.
-- La ventana no tiene botón para abrir archivos: hay que arrastrarlos.
 - `restaurar_nuclear.bat` no recibe bien una ruta que contiene `&` y no tiene
   espacios. En ese caso, usa la ventana.
 
