@@ -1,5 +1,7 @@
 # vidrestore-rs en Android (Termux)
 
+[Volver al inicio](../README.md)
+
 Versión de línea de órdenes para Android ARM64 (aarch64).
 
 ## Requisitos

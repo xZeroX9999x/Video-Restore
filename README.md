@@ -1,38 +1,78 @@
-# vidrestore-rs
+<p align="center">
+  <img src="docs/img/cabecera.jpg" alt="Video-Restore: limpia, reescala y restaura vídeos de mala calidad, con o sin IA" width="100%">
+</p>
 
-Restaura vídeos de mala calidad (ruido, bloques de compresión, parpadeo, audio
-sucio) usando FFmpeg y, opcionalmente, IA en la GPU con Real-ESRGAN y RIFE.
-Está pensado para Windows, con ventana y línea de órdenes; en Android solo hay
-línea de órdenes. No recupera detalle que se haya perdido: limpia, reescala y,
-con IA, reconstruye de forma aproximada.
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-1.95%2B-d9683f?logo=rust&logoColor=white" alt="Rust 1.95 o posterior">
+  <img src="https://img.shields.io/badge/Windows-ventana_y_consola-48365f" alt="Windows: ventana y consola">
+  <img src="https://img.shields.io/badge/Android-Termux-48365f?logo=android&logoColor=white" alt="Android con Termux">
+  <img src="https://img.shields.io/badge/FFmpeg-obligatorio-48365f?logo=ffmpeg&logoColor=white" alt="FFmpeg obligatorio">
+  <img src="https://img.shields.io/badge/IA_en_GPU-Vulkan-48365f?logo=vulkan&logoColor=white" alt="IA en la GPU con Vulkan">
+</p>
 
-El original no se modifica y nunca se sobrescribe un archivo existente. Por
-defecto la salida es `<nombre>_restaurado.mp4`, junto a la entrada.
+<p align="center">
+  <a href="#inicio-rápido-en-windows">Inicio rápido</a> ·
+  <a href="#cómo-funciona">Cómo funciona</a> ·
+  <a href="#presets">Presets</a> ·
+  <a href="#documentación">Documentación</a> ·
+  <a href="CONTRIBUTING.md">Contribuir</a>
+</p>
 
-## Etapas
+Restaura vídeos con ruido, bloques de compresión, parpadeo o audio sucio. Usa
+FFmpeg y, si tienes una GPU compatible, IA con Real-ESRGAN y RIFE. No recupera
+detalle que se haya perdido: limpia, reescala y, con IA, reconstruye de forma
+aproximada.
 
-1. **Análisis** de la entrada y detección de motores y encoder.
-2. **Audio** (todas las pistas, una a una): filtro paso alto, reducción de ruido, compresión y normalización a
-   -16 LUFS.
-3. **Vídeo, por segmentos** de 30 s para no llenar el disco:
-   - limpieza previa: desentrelazado, deblock, deflicker, reducción de ruido,
-     debanding y FPS constantes;
-   - IA opcional: super-resolución (Real-ESRGAN) e interpolación (RIFE);
-     sin Real-ESRGAN se escala con Lanczos;
-   - acabado: escalado, nitidez, color y grano fino;
-   - codificación con NVENC, AMF o QSV si funcionan, o con `libx264`/`libx265`.
-4. **Unión** de los segmentos, el audio y los subtítulos, y verificación del
-   resultado.
+<p align="center">
+  <img src="docs/img/comparacion.png" alt="El mismo fotograma antes, con ruido y bloques, y después de restaurarlo" width="100%">
+  <br>
+  <sub>Resultado real del preset <code>nuclear</code> sin IA, sobre una escena dibujada y degradada para la demostración (320x240 a 640x480).</sub>
+</p>
 
-## Inicio rápido en Windows
+## Qué hace
 
-Requisitos:
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <img src="docs/img/iconos/limpieza.svg" width="32" alt=""><br>
+      <b>Limpieza de imagen</b><br>
+      Quita ruido, bloques, parpadeo y bandas de color, y desentrelaza.
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/img/iconos/ia.svg" width="32" alt=""><br>
+      <b>IA opcional</b><br>
+      Super-resolución y el doble de FPS en la GPU. Sin IA, escala con Lanczos.
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/img/iconos/audio.svg" width="32" alt=""><br>
+      <b>Audio restaurado</b><br>
+      Reduce el ruido e iguala el volumen de todas las pistas.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img src="docs/img/iconos/subtitulos.svg" width="32" alt=""><br>
+      <b>Subtítulos</b><br>
+      Conserva los del vídeo e incorpora los archivos sueltos y sus fuentes.
+    </td>
+    <td valign="top">
+      <img src="docs/img/iconos/reanudar.svg" width="32" alt=""><br>
+      <b>Se puede reanudar</b><br>
+      Tras un corte o una cancelación, continúa por donde iba.
+    </td>
+    <td valign="top">
+      <img src="docs/img/iconos/original.svg" width="32" alt=""><br>
+      <b>Original intacto</b><br>
+      Nunca modifica la entrada ni sobrescribe un archivo existente.
+    </td>
+  </tr>
+</table>
 
-- Rust 1.95 o posterior ([rustup](https://rustup.rs)) con herramientas de
-  compilación MSVC o GNU.
-- Para la IA, una GPU compatible con Vulkan.
+## <img src="docs/img/iconos/inicio.svg" width="26" align="top" alt=""> Inicio rápido en Windows
 
-En la carpeta del proyecto:
+Necesitas [Rust](https://rustup.rs) 1.95 o posterior con las herramientas de
+compilación MSVC o GNU y, para la IA, una GPU compatible con Vulkan. En la
+carpeta del proyecto:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\setup_bins.ps1 -Download
@@ -40,195 +80,90 @@ cargo build --release
 cargo run --release
 ```
 
-El primer comando descarga `ffmpeg`, Real-ESRGAN y RIFE en `bin\` (unos
-600 MB). Sin argumentos se abre la ventana: arrastra los vídeos, elige las
-opciones y pulsa «Iniciar».
+La primera orden descarga FFmpeg, Real-ESRGAN y RIFE en `bin\` (unos 600 MB). La
+última abre la ventana: arrastra los vídeos, elige las opciones y pulsa
+«Iniciar».
 
-### Versión portable
-
-Junta en una misma carpeta:
-
-```text
-vidrestore-rs.exe        (de target\release\)
-bin\                     (la que creó setup_bins.ps1)
-restaurar_nuclear.bat
-```
-
-El programa busca los binarios en `bin\` junto al ejecutable, en `.\bin` de la
-carpeta actual y en el `PATH`. Por eso conviene usar esta disposición en lugar
-de abrir directamente `target\release\vidrestore-rs.exe`.
-
-Arrastra uno o varios vídeos sobre `restaurar_nuclear.bat` para restaurarlos con
-el preset `nuclear` sin abrir la ventana. Si la IA está disponible la usa, y
-puede tardar muchísimo.
-
-## Línea de órdenes
-
-```text
-vidrestore-rs [OPCIONES] ENTRADA...
-```
-
-| Opción | Significado | Por defecto |
-| --- | --- | --- |
-| `-o`, `--output SALIDA` | Archivo `.mp4` o `.mkv` (solo con una entrada) | `<nombre>_restaurado.mp4` |
-| `-p`, `--preset PRESET` | `balanced`, `aggressive` o `nuclear` | `aggressive` |
-| `--scale N` | Escala de salida: `2` o `4` | `2` |
-| `--fps2x` | Duplica los FPS con RIFE | no |
-| `--codec CODEC` | `h264` o `hevc` | `h264` |
-| `--chunk-seconds N` | Duración de los segmentos, de 5 a 600 | `30` |
-| `--work-dir DIR` | Carpeta de temporales | la de la salida |
-| `--no-ai` | No usa los motores de IA | no |
-| `--restart` | Descarta el trabajo guardado y empieza de cero | no |
-| `-h`, `--help` | Muestra la ayuda | |
-| `-V`, `--version` | Muestra la versión | |
-
-Ejemplos:
+Desde la línea de órdenes:
 
 ```powershell
-# Prueba rápida, sin IA
 .\vidrestore-rs.exe clip.avi --preset balanced --no-ai
-
-# Máxima limpieza, HEVC y salida en MKV
-.\vidrestore-rs.exe pelicula.mpg -p nuclear --codec hevc -o limpia.mkv
-
-# Varios vídeos, con los temporales en otro disco
-.\vidrestore-rs.exe uno.avi dos.avi --work-dir D:\temporales
 ```
 
-El progreso se escribe en la salida de error y la ruta de cada resultado en la
-salida estándar. Ctrl+C cancela (código de salida 130).
+> [!TIP]
+> Prueba primero con un clip corto. Con IA, una película puede tardar días.
 
-### Reanudar un trabajo interrumpido
+> [!IMPORTANT]
+> El proyecto está en desarrollo. Todavía no se han probado en Windows la ventana,
+> los scripts, la IA real ni la codificación por GPU.
 
-Tras un corte, un fallo o una cancelación, repite la misma orden: el programa
-comprueba los segmentos terminados y continúa por el siguiente. En la ventana,
-usa «Reanudar» o vuelve a añadir el vídeo con las mismas opciones.
+La [guía de uso](docs/uso.md) explica todas las opciones y cómo preparar una
+carpeta portable. Para el móvil, consulta la [guía de Android](docs/android.md).
 
-El trabajo se guarda en una carpeta `.vidrestore-…` junto a la salida (o en
-`--work-dir`) si hay al menos un segmento terminado, y se borra al acabar bien.
-Ocupa espacio hasta entonces; para eliminarla usa «Descartar» o bórrala a mano.
-Si cambias el vídeo o las opciones, empieza un trabajo nuevo. Si cambia el
-codificador o el motor de IA disponible, el programa avisa y se detiene en lugar
-de mezclar segmentos distintos.
+## <img src="docs/img/iconos/etapas.svg" width="26" align="top" alt=""> Cómo funciona
 
-## Pistas de audio y subtítulos
+```mermaid
+flowchart LR
+    E([Vídeo]) --> A[Análisis]
+    A --> S[Audio<br>pista a pista]
+    A --> L[Limpieza<br>por segmentos]
+    L --> R[Reescalado<br>IA o Lanczos]
+    R --> F[Acabado<br>nitidez, color y grano]
+    F --> C[Codificación<br>GPU o CPU]
+    S --> U[Unión y<br>verificación]
+    C --> U
+    U --> O([MP4 o MKV])
+```
 
-Se conservan todas las pistas de audio, restauradas, y los subtítulos incluidos
-en el vídeo, con su idioma, título y marcas (predeterminada, forzados...). Los
-subtítulos dependen del formato de salida:
+El vídeo se procesa en segmentos de 30 segundos para no llenar el disco. Cada
+segmento terminado se guarda, y por eso se puede reanudar. Al final se unen sin
+recodificar y se comprueba el resultado.
 
-| Subtítulos | MP4 | MKV |
-| --- | --- | --- |
-| SRT, WebVTT, texto de MP4 | Sí | Sí |
-| ASS/SSA | Sin estilos | Sí, con sus fuentes |
-| De imagen: PGS, DVD, DVB | No | Sí |
+## <img src="docs/img/iconos/presets.svg" width="26" align="top" alt=""> Presets
 
-El programa avisa de lo que se pierde. Para salida MKV, elige el formato en la
-ventana o usa `-o nombre.mkv`. Si una pista de audio adicional o los subtítulos
-no se pueden procesar, se omiten con un aviso.
-
-### Subtítulos `.srt` y `.ass` sueltos
-
-También se incorporan los `.srt` y `.ass` que estén en la misma carpeta y se llamen como
-el vídeo. Para `peli.avi`:
-
-| Archivo | Resultado |
-| --- | --- |
-| `peli.srt` | Sin idioma indicado |
-| `peli.es.srt`, `peli.spa.srt`, `peli.español.srt` | Español |
-| `peli.pt-BR.srt` | Portugués, con título «pt-BR» |
-| `peli.es.forced.srt` | Español, forzados |
-| `peli.en.sdh.srt` | Inglés, para sordos |
-
-Con `.ass` los nombres son iguales; sus estilos solo se conservan en MKV. En ese
-formato se adjuntan también las fuentes `.ttf`, `.otf` y `.ttc` que use algún
-`.ass` suelto, si están en la carpeta del vídeo o en sus subcarpetas (hasta tres
-niveles). Se reconocen por su nombre interno, no por
-el del archivo, y se avisa de las que falten.
-
-Con otro sufijo (`peli.parte2.srt`) no se incluye, porque puede ser de otro
-vídeo. Se admiten UTF-8, UTF-16 con BOM y Windows-1252; los originales no se
-modifican. Se pueden añadir antes de reanudar un trabajo interrumpido.
-
-## Presets
-
-| Preset | Qué hace | Modelo de IA | Lentitud con IA |
+| Preset | Para qué sirve | Modelo de IA | Lentitud con IA |
 | --- | --- | --- | --- |
-| `balanced` | Limpieza moderada, para defectos leves | `realesr-animevideov3` | Lento |
-| `aggressive` | Limpieza fuerte, para mala calidad | `realesrgan-x4plus` | Mucho más lento |
-| `nuclear` | Limpieza máxima, para material muy degradado | `realesrgan-x4plus` | Mucho más lento |
+| `balanced` | Defectos leves | `realesr-animevideov3` | Lento |
+| `aggressive` (por defecto) | Mala calidad | `realesrgan-x4plus` | Mucho más lento |
+| `nuclear` | Material muy degradado | `realesrgan-x4plus` | Mucho más lento |
 
-Con escala 2x, `aggressive` y `nuclear` escalan a 4x y reducen después. Sin IA
-los tres usan Lanczos y la diferencia de tiempo es mucho menor.
+Los presets fuertes pueden borrar textura o detalle fino. Con escala 2x,
+`aggressive` y `nuclear` escalan a 4x y reducen después. Sin IA, los tres usan
+Lanczos y la diferencia de tiempo es mucho menor.
 
-**Prueba antes con un clip corto.** Los presets fuertes pueden borrar textura o
-detalle fino, y con IA una película puede tardar días.
+## <img src="docs/img/iconos/medidas.svg" width="26" align="top" alt=""> Resultados medidos
 
-## Android
-
-Versión de línea de órdenes para Termux, sin IA: ver
-[docs/android.md](docs/android.md).
-
-## Desarrollo
-
-Antes de dar un cambio por bueno:
-
-```sh
-cargo check --no-default-features
-cargo check
-cargo test
-```
-
-Las pruebas con `ffmpeg` real están marcadas como ignoradas:
-
-```sh
-cargo test -- --include-ignored
-```
-
-Demostración de extremo a extremo (bash; en Windows, por ejemplo con Git Bash).
-Genera un vídeo degradado, lo restaura y deja una imagen comparativa en
-`prueba_e2e/`, que no debe existir de antes:
-
-```sh
-bash scripts/prueba_e2e.sh
-```
-
-Si el proyecto está en un almacenamiento `noexec` (como `/storage` en Android),
-cargo no puede ejecutar ahí sus build scripts:
-
-```sh
-export CARGO_TARGET_DIR="$HOME/.cache/vidrestore-target"
-```
-
-## Resultados medidos
-
-Clips **sintéticos** de 320x240, escalado Lanczos, sin IA (SSIM / PSNR; más es
-mejor):
+Clips sintéticos de 320x240, sin IA. SSIM y PSNR miden el parecido con el
+original sin degradar; más es mejor.
 
 | Clip | Degradado | `balanced` | `nuclear` |
 | --- | --- | --- | --- |
-| `testsrc2` | 0,804 / 27,97 dB | 0,887 / 29,86 dB | 0,914 / 30,55 dB |
-| `mandelbrot` | 0,770 / 29,20 dB | 0,827 / 29,23 dB | 0,873 / 30,25 dB |
+| `testsrc2` | 0,804 / 27,97 dB | 0,887 / 29,86 dB | **0,914 / 30,55 dB** |
+| `mandelbrot` | 0,770 / 29,20 dB | 0,827 / 29,23 dB | **0,873 / 30,25 dB** |
 
 Son patrones generados por ordenador: estas cifras no predicen el resultado en
 películas reales.
 
-## Límites y problemas conocidos
+## <img src="docs/img/iconos/limites.svg" width="26" align="top" alt=""> Límites conocidos
 
-- De los subtítulos sueltos solo se incorporan los `.srt` y `.ass`. Los
-  subtítulos ocultos (CEA-608) y el teletexto se pierden.
+- Solo se desentrelaza si el vídeo está marcado como entrelazado.
+- Los subtítulos ocultos (CEA-608) y el teletexto se pierden.
 - Con varias pistas, el audio tarda proporcionalmente más.
 - Al reanudar se repite el segmento que estaba a medias.
-- Solo se desentrelaza si el vídeo está marcado como entrelazado.
-- Con IA una película puede tardar muchas horas o días.
-- `restaurar_nuclear.bat` no recibe bien una ruta que contiene `&` y no tiene
-  espacios. En ese caso usa la ventana.
 - La ventana no tiene botón para abrir archivos: hay que arrastrarlos.
-- Todavía sin probar en Windows: la IA real, NVENC/AMF/QSV, la ventana y los
-  scripts.
+- `restaurar_nuclear.bat` no recibe bien una ruta que contiene `&` y no tiene
+  espacios. En ese caso, usa la ventana.
+
+## <img src="docs/img/iconos/documentacion.svg" width="26" align="top" alt=""> Documentación
+
+| Guía | Contenido |
+| --- | --- |
+| [Uso](docs/uso.md) | Opciones, ejemplos, versión portable y reanudación |
+| [Audio y subtítulos](docs/subtitulos.md) | Formatos, nombres de archivo, idiomas y fuentes |
+| [Android](docs/android.md) | Compilación y uso en Termux, sin IA |
+| [Contribuir](CONTRIBUTING.md) | Compilación, pruebas y estructura del código |
 
 ## Licencias
 
-FFmpeg, Real-ESRGAN y RIFE son programas de terceros con sus propias licencias;
-no se incluyen en este proyecto. Este proyecto todavía no tiene una licencia
-definida.
+FFmpeg, Real-ESRGAN y RIFE son programas de terceros con sus propias licencias y
+no se incluyen aquí. Este proyecto todavía no tiene una licencia definida.
