@@ -38,6 +38,9 @@ const OLD_AUDIO: &str = "audio.m4a";
 /// Audio a medio restaurar.
 pub(crate) const AUDIO_PARTIAL: &str = "parcial_audio.m4a";
 
+/// Fotogramas que entraron al codificador por hardware en el último segmento.
+pub(crate) const ENCODER_STATS: &str = "codificador.txt";
+
 /// Espera antes de repetir un análisis fallido.
 const PROBE_RETRY: Duration = Duration::from_millis(200);
 
@@ -355,6 +358,7 @@ fn clean(dir: &Path, everything: bool) -> anyhow::Result<()> {
                 OLD_AUDIO,
                 AUDIO_PARTIAL,
                 MANIFEST_PARTIAL,
+                ENCODER_STATS,
                 "progreso.txt",
                 "salida.mp4",
                 "salida.mkv",
@@ -749,6 +753,8 @@ pub(crate) mod tests {
             // Los segmentos sirven igual para MP4 que para MKV.
             container: Container::Mkv,
             restart: true,
+            // El codificador se comprueba en el manifiesto.
+            hardware: false,
             ..base.clone()
         };
         assert_eq!(folder(&same), identity.folder());
@@ -890,6 +896,7 @@ pub(crate) mod tests {
             "parcial_1.mp4",
             AUDIO_PARTIAL,
             "progreso.txt",
+            ENCODER_STATS,
             "salida.mp4",
             "lista.txt",
         ];

@@ -45,6 +45,7 @@ vidrestore-rs [OPCIONES] ENTRADA...
 | `--chunk-seconds N` | Duración de los segmentos, de 5 a 600 | `30` |
 | `--work-dir DIR` | Carpeta de temporales | la de la salida |
 | `--no-ai` | No usa los motores de IA | no |
+| `--no-hw` | Codifica con la CPU, sin aceleración por hardware | no |
 | `--restart` | Descarta el trabajo guardado y empieza de cero | no |
 | `-h`, `--help` | Muestra la ayuda | |
 | `-V`, `--version` | Muestra la versión | |
@@ -65,8 +66,9 @@ salida estándar. Ctrl+C cancela (código de salida 130).
 
 ## Codificación
 
-El programa prueba NVENC, AMF y QSV, en ese orden, y usa el primero que funcione.
-Si no hay ninguno, codifica con la CPU (`libx264` o `libx265`).
+El programa prueba NVENC, AMF, QSV y, en Android, MediaCodec, en ese orden, y usa
+el primero que funcione. Si no hay ninguno, codifica con la CPU (`libx264` o
+`libx265`). Con `--no-hw` usa siempre la CPU.
 
 ## Reanudar un trabajo interrumpido
 

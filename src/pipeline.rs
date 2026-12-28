@@ -75,6 +75,8 @@ pub struct Options {
     pub use_ai: bool,
     /// Descartar el trabajo guardado de estas opciones y empezar de cero.
     pub restart: bool,
+    /// Codificar por hardware si hay un encoder utilizable.
+    pub hardware: bool,
 }
 
 impl Options {
@@ -92,6 +94,7 @@ impl Options {
             work_dir: None,
             use_ai: true,
             restart: false,
+            hardware: true,
         }
     }
 }
@@ -357,7 +360,14 @@ fn restore(
         Some(_) => FrameRate::new(info.fps.num().saturating_mul(2), info.fps.den())?,
         None => info.fps,
     };
-    let encoder = encoder::detect(&toolbox.ffmpeg, options.codec, size)?;
+    let encoder = encoder::detect(
+        &toolbox.ffmpeg,
+        &toolbox.ffprobe,
+        options.codec,
+        size,
+        fps,
+        options.hardware,
+    )?;
     check(cancel)?;
 
     reporter.chunks = chunks.len();
@@ -872,6 +882,8 @@ impl Work<'_> {
         let finished = saved.last().is_some_and(|segment| segment.end);
         let pending = if finished { chunks.len() } else { saved.len() };
         reporter.segments_started = Some(Instant::now());
+        // Cabeceras del primer segmento del trabajo; solo con MediaCodec.
+        let mut headers: Option<String> = None;
 
         for &chunk in chunks.iter().skip(pending) {
             check(self.cancel)?;
@@ -891,6 +903,25 @@ impl Work<'_> {
             // Un `ffmpeg` interrumpido puede acabar bien con menos fotogramas.
             check(self.cancel)?;
             if encoded > 0 {
+                // Con cabeceras distintas, la unión sin recodificar corrompe el vídeo.
+                if self.encoder.is_mediacodec()
+                    && let Some(first) = segments.first()
+                {
+                    let expected = match headers.take() {
+                        Some(expected) => expected,
+                        None => {
+                            encoder::extradata_hash(&self.toolbox.ffprobe, &self.dir.join(first))?
+                        }
+                    };
+                    if encoder::extradata_hash(&self.toolbox.ffprobe, &partial)? != expected {
+                        anyhow::bail!(
+                            "el codificador por hardware cambió las cabeceras en el segmento {}; \
+                             repite con --no-hw --restart para usar la CPU",
+                            chunk.index + 1
+                        );
+                    }
+                    headers = Some(expected);
+                }
                 let segment = Segment {
                     index: chunk.index,
                     frames: encoded,
@@ -965,7 +996,7 @@ impl Work<'_> {
 
         command
             .args(["-an", "-sn", "-dn", "-c:v", self.encoder.ffmpeg_name()])
-            .args(self.encoder.quality_args())
+            .args(self.encoder.quality_args(self.size, self.fps))
             .args(["-pix_fmt", self.encoder.pix_fmt()]);
         if self.encoder.codec() == Codec::Hevc {
             command.args(["-tag:v", "hvc1"]);
@@ -974,8 +1005,22 @@ impl Work<'_> {
         // del MP4 hace que la unión dé instantes exactos.
         command
             .args(["-fps_mode", "passthrough", "-video_track_timescale"])
-            .arg(self.fps.num().to_string())
-            .arg(output);
+            .arg(self.fps.num().to_string());
+        // MediaCodec puede perder fotogramas sin dar error: se anotan los que
+        // le entran, uno por línea.
+        let stats = self
+            .encoder
+            .is_mediacodec()
+            .then(|| self.dir.join(resume::ENCODER_STATS));
+        if let Some(stats) = &stats {
+            // El del segmento anterior; que no exista es lo normal.
+            let _ = fs::remove_file(stats);
+            command
+                .arg("-stats_enc_pre")
+                .arg(stats)
+                .args(["-stats_enc_pre_fmt", "{n}"]);
+        }
+        command.arg(output);
 
         reporter.segment(position, Phase::Encode, 0.0);
         let (encoded, _) = tools::run_with_progress(
@@ -986,6 +1031,14 @@ impl Work<'_> {
             ENCODE_STALL,
             &mut |done| reporter.segment(position, Phase::Encode, ratio(done, expected)),
         )?;
+        // Al cancelar faltan fotogramas sin que sea culpa del codificador.
+        if let Some(stats) = &stats
+            && !self.cancel.load(Ordering::Relaxed)
+        {
+            let entered =
+                fs::read(stats).with_context(|| format!("no se pudo leer {}", stats.display()))?;
+            check_frames(&entered, encoded)?;
+        }
 
         // Sin IA, dar menos fotogramas de los pedidos indica el final.
         let short = !position.active.any() && encoded < chunk.frames;
@@ -1111,6 +1164,20 @@ impl Work<'_> {
         .context("falló la unión de los segmentos")?;
         Ok(output)
     }
+}
+
+/// Comprueba que hayan salido todos los fotogramas que entraron al codificador,
+/// anotados uno por línea en `stats`.
+fn check_frames(stats: &[u8], encoded: u64) -> anyhow::Result<()> {
+    let entered = stats.iter().filter(|&&byte| byte == b'\n').count() as u64;
+    if encoded < entered {
+        anyhow::bail!(
+            "el codificador por hardware perdió fotogramas ({} de {entered}); \
+             repite con --no-hw --restart para usar la CPU",
+            entered - encoded
+        );
+    }
+    Ok(())
 }
 
 /// Motores activos, que determinan el peso de cada fase.
@@ -1624,6 +1691,22 @@ mod tests {
     }
 
     #[test]
+    fn detecta_los_fotogramas_perdidos_por_el_codificador() {
+        assert!(check_frames(b"0\n1\n2\n", 3).is_ok());
+        // Un segmento sin fotogramas de entrada es el final del vídeo.
+        assert!(check_frames(b"", 0).is_ok());
+
+        for (encoded, lost) in [(0, "(3 de 3)"), (2, "(1 de 3)")] {
+            let error = check_frames(b"0\n1\n2\n", encoded)
+                .expect_err("faltan fotogramas")
+                .to_string();
+
+            assert!(error.contains(lost), "{error}");
+            assert!(error.contains("--no-hw --restart"), "{error}");
+        }
+    }
+
+    #[test]
     fn filtro_de_aspecto() {
         assert_eq!(setsar(Some((16, 15))), "setsar=16/15");
         assert_eq!(setsar(None), "setsar=1");
@@ -1932,7 +2015,11 @@ mod tests {
                     "entrada.mkv",
                 ],
             );
-            let options = options(&tmp.path().join("entrada.mkv"));
+            // La CPU, para comparar las salidas byte a byte.
+            let options = Options {
+                hardware: false,
+                ..options(&tmp.path().join("entrada.mkv"))
+            };
             let (reference, _) = restore_ok(&toolbox, &options);
             assert_eq!(saved_job(&options), None);
 
@@ -2618,7 +2705,11 @@ mod tests {
         fn reanudar_reutiliza_todas_las_pistas_de_audio() {
             let toolbox = toolbox();
             let tmp = tempfile::tempdir().expect("directorio temporal");
-            let options = options(&multi_track(&toolbox, tmp.path()));
+            // La CPU, para comparar las salidas byte a byte.
+            let options = Options {
+                hardware: false,
+                ..options(&multi_track(&toolbox, tmp.path()))
+            };
             let (reference, _) = restore_ok(&toolbox, &options);
 
             interrupt(&toolbox, &options, 3);
@@ -2642,7 +2733,11 @@ mod tests {
             let toolbox = toolbox();
             let tmp = tempfile::tempdir().expect("directorio temporal");
             let input = silent_video(&toolbox, tmp.path(), "7", "null");
-            let options = options(&input);
+            // La CPU, para comparar las salidas byte a byte.
+            let options = Options {
+                hardware: false,
+                ..options(&input)
+            };
             let (reference, _) = restore_ok(&toolbox, &options);
 
             interrupt(&toolbox, &options, 3);
@@ -2726,6 +2821,57 @@ mod tests {
 
             assert_eq!(saved_job(&options), None);
             assert_eq!(entries(tmp.path()), [OsString::from("mudo.mp4")]);
+        }
+
+        #[test]
+        #[ignore = "requiere ffmpeg en el PATH"]
+        fn los_segmentos_de_mediacodec_se_unen_sin_errores() {
+            let toolbox = toolbox();
+            let fps = FrameRate::new(25, 1).expect("fps válido");
+            for codec in [Codec::H264, Codec::Hevc] {
+                let encoder = encoder::detect(
+                    &toolbox.ffmpeg,
+                    &toolbox.ffprobe,
+                    codec,
+                    (640, 480),
+                    fps,
+                    true,
+                )
+                .expect("algún encoder funciona");
+                if !encoder.is_mediacodec() {
+                    eprintln!("sin MediaCodec utilizable para {codec:?}; no se prueba");
+                    continue;
+                }
+                let tmp = tempfile::tempdir().expect("directorio temporal");
+                let args = "-f lavfi -t 7 -i testsrc2=s=320x240:r=25 -c:v ffv1 entrada.mkv";
+                let args: Vec<&str> = args.split_whitespace().collect();
+                ffmpeg(&toolbox, tmp.path(), &args);
+                let options = Options {
+                    codec,
+                    ..options(&tmp.path().join("entrada.mkv"))
+                };
+
+                let (output, _) = restore_ok(&toolbox, &options);
+
+                let decoded = tools::command(&toolbox.ffmpeg)
+                    .args(["-v", "error", "-nostdin", "-i"])
+                    .arg(&output)
+                    .args(["-f", "null", "-"])
+                    .output()
+                    .expect("ejecutar ffmpeg");
+                let errors = String::from_utf8_lossy(&decoded.stderr);
+                assert!(decoded.status.success(), "{codec:?}: {errors}");
+                assert!(errors.is_empty(), "{codec:?}: {errors}");
+                assert_eq!(video_pts(&toolbox, &output).len(), 175, "{codec:?}");
+                let entries =
+                    tools::probe_entries(&toolbox.ffprobe, &output, "v:0", "stream=color_space")
+                        .expect("analizar");
+                assert_eq!(
+                    entries.get("stream.color_space").map(String::as_str),
+                    Some("bt709"),
+                    "{codec:?}"
+                );
+            }
         }
 
         #[cfg(unix)]

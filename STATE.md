@@ -63,6 +63,7 @@
 
 ### Fase 5 — Variante Android ARM64
 - [x] `T5.1`: Validar compilación headless (`cargo check --no-default-features`), crear `scripts/build_android.sh` (compilación nativa en Termux y cruzada con `cargo-ndk` para `aarch64-linux-android`) y documentar rutas de ejecución en Android.
+- [x] `T5.2` (añadida a petición del usuario, 2026-12-28): Codificación por hardware en Android con MediaCodec (H.264 y HEVC), con vuelta a la CPU si no funciona o no mantiene la calidad.
 
 ### Fase 6 — Validación Real End-to-End
 - [x] `T6.1`: Crear test de integración y script que genere un video sintético degradado (240p con ruido y bloques fuertes vía FFmpeg), ejecute `vidrestore-rs` en modo `nuclear`, valide salida reproducible con audio y actualice `README.md`.
@@ -169,3 +170,10 @@
 - Instalador por usuario, sin administrador; descarga los componentes elegidos con `setup_bins.ps1`. No se redistribuyen FFmpeg, Real-ESRGAN ni RIFE, que tienen sus propias licencias.
 - El desinstalador borra solo lo instalado o descargado, nunca la carpeta entera.
 - Versión `0.1.0-beta.1`: contenido, recursos y dependencias del `.exe` comprobados desde Linux. Sin ejecutar en Windows (`T4.2`).
+
+### 2026-12-28 — T5.2
+- MediaCodec para H.264 y HEVC, tras NVENC, AMF y QSV. Opción `--no-hw` para usar la CPU.
+- `-bitrate_mode cq` se ignora en H.264: se usa VBR (0,25 bits por píxel) con límites de QP. La prueba previa va a tamaño real y exige que esos límites se noten (≥ 1,25 veces los bytes) y que las cabeceras no cambien con el contenido.
+- Con ruido extremo, MediaCodec termina con código 0 y sin fotogramas: se comparan los que entran (`-stats_enc_pre`) con los que salen y, si faltan, es un error, no el final del vídeo.
+- No se reintenta con otra calidad: en HEVC, unir segmentos con cabeceras distintas corrompe la imagen.
+- Gates, clippy (también Windows) y 175 tests pasan, con MediaCodec real en un SM8750. Sin probar en otros móviles.

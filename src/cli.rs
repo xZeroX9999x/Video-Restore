@@ -75,6 +75,10 @@ pub struct Cli {
     #[arg(long)]
     restart: bool,
 
+    /// Codifica con la CPU, sin aceleración por hardware
+    #[arg(long)]
+    no_hw: bool,
+
     /// Muestra esta ayuda
     #[arg(short = 'h', long = "help", action = ArgAction::Help)]
     _help: Option<bool>,
@@ -119,6 +123,7 @@ impl Cli {
                 work_dir: self.work_dir.clone(),
                 use_ai: !self.no_ai,
                 restart: self.restart,
+                hardware: !self.no_hw,
                 ..Options::new(input)
             })
             .collect())
@@ -426,6 +431,22 @@ mod tests {
                 work_dir: Some("tmp".into()),
                 use_ai: false,
                 restart: true,
+                ..Options::new("a.avi")
+            }]
+        );
+    }
+
+    #[test]
+    fn no_hw_desactiva_el_hardware() {
+        let jobs = parse(&["a.avi", "--no-hw"])
+            .expect("válido")
+            .jobs()
+            .expect("coherente");
+
+        assert_eq!(
+            jobs,
+            [Options {
+                hardware: false,
                 ..Options::new("a.avi")
             }]
         );

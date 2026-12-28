@@ -66,12 +66,33 @@ vidrestore-rs /storage/emulated/0/Movies/viejo.mp4 \
   --preset balanced
 ```
 
+## Codificación por hardware
+
+El programa usa el codificador del teléfono (MediaCodec) en H.264 y HEVC. Antes
+comprueba que funcione con el tamaño del vídeo y que respete la calidad pedida;
+si no, usa la CPU.
+
+Medido en un Snapdragon SM8750 con un clip de 24 segundos, de 640x360 a 1280x720:
+
+| Preset y códec | Hardware | CPU (`--no-hw`) |
+| --- | --- | --- |
+| `balanced`, H.264 | 12,5 s · 34 MB | 16,7 s · 29 MB |
+| `balanced`, HEVC | 12,5 s · 28 MB | 33,1 s · 15 MB |
+| `nuclear`, H.264 | 14,3 s · 53 MB | 22,8 s · 43 MB |
+| `nuclear`, HEVC | 15,0 s · 40 MB | 28,1 s · 13 MB |
+
+También gasta entre 4 y 8 veces menos tiempo de CPU. A cambio, los archivos
+ocupan más, sobre todo en HEVC: si prefieres un archivo pequeño, usa `--no-hw`.
+
+Un trabajo que quedó a medias con la CPU se reanuda con `--no-hw`.
+
 ## Límites
 
 - Sin IA (no hay binarios oficiales de Real-ESRGAN ni RIFE para Android): el
   escalado es Lanczos y `--fps2x` solo avisa: se conservan los FPS originales.
 - Sin interfaz gráfica.
-- Todo va por CPU: es lento y calienta el teléfono. Empieza con clips cortos.
+- Los filtros van por CPU: es lento y calienta el teléfono. Empieza con clips
+  cortos.
 - Para trabajos largos, ejecuta antes `termux-wake-lock` (y `termux-wake-unlock`
   al acabar).
 - Espacio: los temporales van junto a la salida, o a la carpeta de `--work-dir`.
