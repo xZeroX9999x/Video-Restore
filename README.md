@@ -128,7 +128,7 @@ flowchart LR
     A --> L[Limpieza<br>por segmentos]
     L --> R[Reescalado<br>IA o Lanczos]
     R --> F[Acabado<br>nitidez, color y grano]
-    F --> C[Codificación<br>GPU o CPU]
+    F --> C[Codificación<br>hardware o CPU]
     S --> U[Unión y<br>verificación]
     C --> U
     U --> O([MP4 o MKV])
