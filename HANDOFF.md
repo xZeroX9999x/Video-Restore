@@ -23,13 +23,15 @@
 - `T5.2` (PR #11): codificación por hardware en Android (MediaCodec) y opción `--no-hw`. Medidas en `docs/android.md`; probado solo en un SM8750.
 - `T5.3` (PR #12): paquete para Termux (`scripts/empaquetar_android.sh`).
 - Publicada `v0.1.0-beta.2` (preliminar, commit `ad58ecb`): instalador y portable de Windows, paquete de Android y `SHA256SUMS.txt`. Es la única versión en GitHub.
+- `HANDOFF.md` (PR #13) y lista de prueba en Windows, `docs/prueba-windows.md` (PR #14), en el repositorio.
 - Última verificación completa, sobre `T5.3`: 175 pruebas pasan, incluidas las de `ffmpeg` real; `clippy` sin avisos (con y sin ventana, y para Windows).
 
 **Pendiente**:
 - Imagen social: el usuario debe subir `docs/img/vista-previa.jpg` en Settings → Social preview (la API no lo permite).
-- `T4.2` (lo más importante; nada se ha ejecutado nunca en Windows): instalador y desinstalador, portable, `descargar_componentes.bat`, `restaurar_nuclear.bat`, la ventana (también «Abrir archivo» y el selector de formato), Real-ESRGAN y RIFE reales, NVENC/AMF/QSV, la reanudación y los subtítulos sueltos.
+- `T4.2` (lo más importante; aplazada hasta que el usuario esté en el PC; nada se ha ejecutado nunca en Windows): instalador y desinstalador, portable, `descargar_componentes.bat`, `restaurar_nuclear.bat`, la ventana (también «Abrir archivo» y el selector de formato), Real-ESRGAN y RIFE reales, NVENC/AMF/QSV, la reanudación y los subtítulos sueltos.
 - Si `T4.2` sale bien: publicar la `0.1.0` definitiva (propuesta, sin confirmar por el usuario).
-- Sin verificar: MediaCodec en otros móviles, `instalar.sh` dentro de Termux (solo en una carpeta que lo simula), calidad con vídeo real, subtítulos de DVD/DVB y VobSub reales (solo se probó un VobSub sintético), y `build_android.sh --native` en Termux y la vía `cargo-ndk`.
+- Prueba en Termux: aplazada, el usuario no quiere instalar nada por ahora (2026-12-28). `instalar.sh` solo se ha probado en una carpeta que simula Termux.
+- Sin verificar: MediaCodec en otros móviles, calidad con vídeo real, subtítulos de DVD/DVB y VobSub reales (solo se probó un VobSub sintético), y `build_android.sh --native` en Termux y la vía `cargo-ndk`.
 
 ## 2. Archivos tocados y estado de Git
 
@@ -96,7 +98,7 @@ Causa/estado: sin confirmar; quizá por compilar a la vez. No se repitió en 72 
 ```
 /bin/bash: line 1: gh: command not found
 ```
-Causa/estado: no está instalado. Los PR #2 a #12 se abrieron y fusionaron con la API de GitHub y el acceso ya configurado en el repo.
+Causa/estado: no está instalado. Los PR #2 a #14 se abrieron y fusionaron con la API de GitHub y el acceso ya configurado en el repo.
 
 ## 5. Próximos pasos y cómo verificar
 
@@ -149,3 +151,4 @@ ninguno
 - 2026-12-27: `T3.4`, `T3.5`, `T3.6`, `T3.7` y `T3.8` terminadas y fusionadas en `main` (PR #2 a #6).
 - 2026-12-27: `T3.9` y `T3.10` fusionadas (PR #7); rediseño del repositorio fusionado el 2026-12-28 (PR #8).
 - 2026-12-28: licencia MIT, `T4.3`, `T4.4`, `T5.2` y `T5.3` fusionadas (PR #9 a #12). Publicada `v0.1.0-beta.2` para Windows y Android; borrada `v0.1.0-beta.1` (versión y etiqueta) a petición del usuario.
+- 2026-12-28: `HANDOFF.md` y lista de prueba en Windows fusionados (PR #13 y #14); pruebas en Windows y Termux aplazadas por el usuario.
