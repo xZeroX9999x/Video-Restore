@@ -71,7 +71,7 @@ aproximada.
 
 ## <img src="docs/img/iconos/inicio.svg" width="26" align="top" alt=""> Inicio rápido en Windows
 
-Descarga una de las dos versiones en
+Descarga una de las dos versiones para Windows en
 [Releases](https://github.com/xZeroX9999x/Video-Restore/releases):
 
 | Versión | Cómo se usa |
@@ -117,7 +117,11 @@ Desde la línea de órdenes:
 > El proyecto está en desarrollo. Todavía no se han probado en Windows el
 > instalador, la ventana, los scripts, la IA real ni la codificación por GPU.
 
-La [guía de uso](docs/uso.md) explica todas las opciones. Para el móvil, consulta la [guía de Android](docs/android.md).
+La [guía de uso](docs/uso.md) explica todas las opciones.
+
+**En Android**, descarga el paquete `…-android-arm64.tar.gz` de
+[Releases](https://github.com/xZeroX9999x/Video-Restore/releases) y sigue la
+[guía de Android](docs/android.md). Funciona en Termux, sin ventana ni IA.
 
 ## <img src="docs/img/iconos/etapas.svg" width="26" align="top" alt=""> Cómo funciona
 
@@ -178,7 +182,7 @@ películas reales.
 | --- | --- |
 | [Uso](docs/uso.md) | Opciones, ejemplos, versión portable y reanudación |
 | [Audio y subtítulos](docs/subtitulos.md) | Formatos, nombres de archivo, idiomas y fuentes |
-| [Android](docs/android.md) | Compilación y uso en Termux, sin IA |
+| [Android](docs/android.md) | Instalación y uso en Termux, sin IA |
 | [Contribuir](CONTRIBUTING.md) | Compilación, pruebas y estructura del código |
 
 ## Licencia

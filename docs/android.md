@@ -4,6 +4,27 @@
 
 Versión de línea de órdenes para Android ARM64 (aarch64).
 
+## Instalación rápida
+
+1. Descarga `Video-Restore-…-android-arm64.tar.gz` de
+   [Releases](https://github.com/xZeroX9999x/Video-Restore/releases).
+2. En Termux, instala FFmpeg y da acceso al almacenamiento:
+
+   ```sh
+   pkg install ffmpeg
+   termux-setup-storage
+   ```
+
+3. Descomprime e instala, con el nombre del archivo descargado:
+
+   ```sh
+   tar xzf ~/storage/downloads/Video-Restore-0.1.0-beta.2-android-arm64.tar.gz
+   cd Video-Restore
+   bash instalar.sh
+   ```
+
+Si prefieres compilarlo tú, sigue los apartados siguientes.
+
 ## Requisitos
 
 - Termux instalado desde F-Droid o GitHub.
@@ -39,7 +60,7 @@ Si el proyecto está en `/storage` o `/sdcard` y no defines `CARGO_TARGET_DIR`,
 se compila en `$HOME/.cache/vidrestore-target-android`. El script muestra la ruta
 del binario al terminar.
 
-## Instalación
+## Instalación del binario compilado
 
 El binario no puede ejecutarse desde `/sdcard` ni `/storage`: Android monta el
 almacenamiento compartido como `noexec` y `chmod` no lo cambia. Cópialo a

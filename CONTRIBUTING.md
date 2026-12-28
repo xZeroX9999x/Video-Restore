@@ -39,6 +39,17 @@ bash scripts/empaquetar_windows.sh
 
 Necesita NSIS, zip, MinGW-w64 y el target `x86_64-pc-windows-gnu` de Rust.
 
+## Empaquetar para Android
+
+Genera el paquete para Termux (ARM64) y su suma SHA-256:
+
+```sh
+bash scripts/empaquetar_android.sh
+```
+
+Necesita lo mismo que la compilación cruzada de la [guía de
+Android](docs/android.md#compilación).
+
 ## Estructura del código
 
 | Archivo | Contenido |

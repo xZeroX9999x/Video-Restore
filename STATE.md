@@ -64,6 +64,7 @@
 ### Fase 5 — Variante Android ARM64
 - [x] `T5.1`: Validar compilación headless (`cargo check --no-default-features`), crear `scripts/build_android.sh` (compilación nativa en Termux y cruzada con `cargo-ndk` para `aarch64-linux-android`) y documentar rutas de ejecución en Android.
 - [x] `T5.2` (añadida a petición del usuario, 2026-12-28): Codificación por hardware en Android con MediaCodec (H.264 y HEVC), con vuelta a la CPU si no funciona o no mantiene la calidad.
+- [x] `T5.3` (añadida a petición del usuario, 2026-12-28): Paquete para Android ARM64 (Termux), generado con `scripts/empaquetar_android.sh` y publicado en Releases.
 
 ### Fase 6 — Validación Real End-to-End
 - [x] `T6.1`: Crear test de integración y script que genere un video sintético degradado (240p con ruido y bloques fuertes vía FFmpeg), ejecute `vidrestore-rs` en modo `nuclear`, valide salida reproducible con audio y actualice `README.md`.
@@ -177,3 +178,7 @@
 - Con ruido extremo, MediaCodec termina con código 0 y sin fotogramas: se comparan los que entran (`-stats_enc_pre`) con los que salen y, si faltan, es un error, no el final del vídeo.
 - No se reintenta con otra calidad: en HEVC, unir segmentos con cabeceras distintas corrompe la imagen.
 - Gates, clippy (también Windows) y 175 tests pasan, con MediaCodec real en un SM8750. Sin probar en otros móviles.
+
+### 2026-12-28 — T5.3
+- `scripts/empaquetar_android.sh`: `.tar.gz` con el binario, `instalar.sh`, instrucciones y licencias. Versión `0.1.0-beta.2`.
+- El paquete restaura en H.264 y HEVC (MediaCodec) y con `--no-hw`, ejecutado desde PRoot en el teléfono. 175 tests pasan. Sin probar: `instalar.sh` dentro de Termux (solo en una carpeta que lo simula).

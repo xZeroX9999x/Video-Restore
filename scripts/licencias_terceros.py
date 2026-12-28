@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Reúne las licencias de las dependencias que se enlazan en el exe de Windows.
+"""Reúne las licencias de las dependencias que se enlazan en el ejecutable.
 
-Uso: python3 scripts/licencias_terceros.py ARCHIVO_DE_SALIDA
+Uso: python3 scripts/licencias_terceros.py ARCHIVO_DE_SALIDA [TARGET [--sin-ventana]]
+
+Sin TARGET se usa el de Windows. Con --sin-ventana no se cuentan las
+dependencias de la interfaz gráfica (--no-default-features).
 """
 
 import hashlib
@@ -11,16 +14,19 @@ import sys
 from pathlib import Path
 
 PREFIJOS = ("license", "licence", "copying", "notice", "unlicense")
-TARGET = "x86_64-pc-windows-gnu"
+TARGET_WINDOWS = "x86_64-pc-windows-gnu"
 
 
-def leer_metadata():
+def leer_metadata(target, sin_ventana):
     manifiesto = Path(__file__).resolve().parent.parent / "Cargo.toml"
+    orden = [
+        "cargo", "metadata", "--format-version", "1", "--locked",
+        "--filter-platform", target, "--manifest-path", str(manifiesto),
+    ]
+    if sin_ventana:
+        orden.append("--no-default-features")
     salida = subprocess.run(
-        [
-            "cargo", "metadata", "--format-version", "1", "--locked",
-            "--filter-platform", TARGET, "--manifest-path", str(manifiesto),
-        ],
+        orden,
         check=True,
         stdout=subprocess.PIPE,
     ).stdout
@@ -69,10 +75,13 @@ def archivos_de_licencia(paquete):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("uso: licencias_terceros.py ARCHIVO_DE_SALIDA")
+    argumentos = sys.argv[1:]
+    if not 1 <= len(argumentos) <= 3 or argumentos[2:] not in ([], ["--sin-ventana"]):
+        sys.exit("uso: licencias_terceros.py ARCHIVO_DE_SALIDA [TARGET [--sin-ventana]]")
+    target = argumentos[1] if len(argumentos) > 1 else TARGET_WINDOWS
+    sin_ventana = len(argumentos) == 3
 
-    paquetes = dependencias_normales(leer_metadata())
+    paquetes = dependencias_normales(leer_metadata(target, sin_ventana))
     sin_licencia = [
         f"{p['name']} {p['version']}" for p in paquetes
         if not (p.get("license") or p.get("license_file"))
@@ -84,10 +93,15 @@ def main():
         "Licencias de las bibliotecas de terceros incluidas en Video-Restore",
         "",
         "El programa contiene también la biblioteca estándar de Rust (MIT o",
-        "Apache-2.0, https://github.com/rust-lang/rust) y el código de arranque de",
-        "MinGW-w64 (https://www.mingw-w64.org).",
-        "",
     ]
+    if "windows" in target:
+        lineas += [
+            "Apache-2.0, https://github.com/rust-lang/rust) y el código de arranque de",
+            "MinGW-w64 (https://www.mingw-w64.org).",
+            "",
+        ]
+    else:
+        lineas += ["Apache-2.0, https://github.com/rust-lang/rust).", ""]
     ya_incluidos = {}
     for paquete in paquetes:
         titulo = f"{paquete['name']} {paquete['version']}"
@@ -114,8 +128,8 @@ def main():
                 lineas += [f"--- {nombre}", "", texto, ""]
 
     # Con BOM para que el Bloc de notas reconozca UTF-8.
-    Path(sys.argv[1]).write_text("\n".join(lineas) + "\n", encoding="utf-8-sig", newline="\n")
-    print(f"Licencias de {len(paquetes)} crates en {sys.argv[1]}")
+    Path(argumentos[0]).write_text("\n".join(lineas) + "\n", encoding="utf-8-sig", newline="\n")
+    print(f"Licencias de {len(paquetes)} crates en {argumentos[0]}")
 
 
 if __name__ == "__main__":
